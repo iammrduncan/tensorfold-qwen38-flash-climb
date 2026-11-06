@@ -15,6 +15,7 @@ const slide_mod = @import("cuda_slide.zig");
 const train = @import("cuda_train.zig");
 const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
+const prompt_logprobs = @import("cuda_prompt_logprobs.zig");
 const be = lanes.backend;
 const ring = 1024;
 const round_streams = 32; // Streams a round takes at most (a round with more live streams takes them in turns).
@@ -182,6 +183,13 @@ pub fn Namespace(comptime Tri: type) type {
             /// --slide: the pocket's layout, from config.json at load.
             lay: living.Layout = undefined,
             kv: kvl.State = .{},
+            /// prompt_logprobs: the logprob kernel and a chunk's scores, made at the first stream that asks.
+            prompt_scores: ?prompt_logprobs.Rows = null,
+
+            fn promptScores(self: *Cuda) !*prompt_logprobs.Rows {
+                if (self.prompt_scores == null) self.prompt_scores = try prompt_logprobs.Rows.init(self.engine.driver);
+                return &self.prompt_scores.?;
+            }
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
@@ -227,9 +235,15 @@ pub fn Namespace(comptime Tri: type) type {
                     .probabilities = probabilitiesFn,
                     .score = @import("cuda_score.zig").Hook(Cuda, Tri).call,
                     .first_masked = firstMaskedFn,
+                    .prompt_rows = true,
                     .first_row = firstRowFn,
                 };
-                const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
+                // tensor ranks give no prompt rows: each rank's pass holds half the heads' scores
+                const ranked_table = comptime blk: {
+                    var t = @import("cuda_score.zig").withoutScore(scoring_table);
+                    t.prompt_rows = false;
+                    break :blk t;
+                };
                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
             }
 
@@ -290,7 +304,8 @@ pub fn Namespace(comptime Tri: type) type {
                 if (s.logprobs != null and s.max_new > 1) return error.LogprobsAfterFirstToken;
                 const gop = try self.lanes.getOrPut(self.gpa, s);
                 if (gop.found_existing) dropLane(self, gop.value_ptr);
-                const drafting = self.head != null and s.drafts;
+                // a prompt_logprobs stream's chunks take every row's scores, which the head's prompt pass doesn't give
+                const drafting = self.head != null and s.drafts and s.prompt_logprobs == null;
                 // without the head's drafts, one row a stream a round: only a drafted window can rewind its states
                 if (!drafting) {
                     s.drafts = false;
@@ -320,15 +335,18 @@ pub fn Namespace(comptime Tri: type) type {
                 } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initKv(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, headKv(self, cap));
                 if (l.draft) |*d| d.label = s.id;
                 s.cached = 0;
+                // prompt_logprobs: every prompt row from the first, so nothing kept is restored
+                const from_zero = s.prompt_logprobs != null;
+                if (from_zero) s.prompt_rows.clearRetainingCapacity();
                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
-                if (self.ranks == null) try snaps.resumeKept(self, s, l, ids.len);
+                if (self.ranks == null and !from_zero) try snaps.resumeKept(self, s, l, ids.len);
                 if (s.images.len != 0) {
                     const v = self.vision orelse return error.VisionNotEnabled;
                     l.seq.media = try v.state(ids, s.images, if (self.ranks == null) l.filled.? else 0);
                     if (self.ranks) |r| try r.setMedia(&l.seq);
                 }
                 if (l.draft) |*d| d.media = if (l.seq.media) |*m| m.view() else null;
-                if (self.ranks != null) try snaps.resumeKept(self, s, l, ids.len);
+                if (self.ranks != null and !from_zero) try snaps.resumeKept(self, s, l, ids.len);
                 return l;
             }
             /// One prompt chunk, rows picked as it starts (busy for a warm pass), cut at an unkept mark; true at last.
@@ -340,6 +358,18 @@ pub fn Namespace(comptime Tri: type) type {
                     return error.Cancelled;
                 }
                 const rows = @import("cuda_chunk.zig").passRows(&self.lanes, s, if (s.yield_check == null) self.engine.chunk else self.engine.busy_chunk, self.engine.busy_chunk);
+                // prompt_logprobs: chunks of at most prompt_logprobs.max_rows, every row's scores, no state kept on the way
+                if (s.prompt_logprobs) |k| {
+                    if (self.ranks != null or l.draft != null) return error.PromptLogprobsUnsupported;
+                    const stop = @min(ids.len, at + @min(rows, prompt_logprobs.max_rows));
+                    const r = try self.promptScores();
+                    self.engine.ngram.warmAhead(ids, stop, @min(ids.len, stop + rows));
+                    try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..stop], .{ .logits = .all, .logits_out = r.logits.ptr, .prompt = true });
+                    try r.take(self.stream, self.gpa, s, ids, at, stop - at, k);
+                    const done = stop == ids.len;
+                    l.filled = if (done) null else stop;
+                    return done;
+                }
                 var marks: [prompt.batch.max_marks]prompt.batch.Mark = .{ .{}, .{} };
                 defer snaps.dropPrepared(self, l);
                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
@@ -379,6 +409,7 @@ pub fn Namespace(comptime Tri: type) type {
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
             own.logits.free();
+            if (own.prompt_scores) |*r| r.deinit();
             if (own.head) |h| h.deinit();
             if (own.vision) |v| v.deinit();
             if (own.ranks) |r| r.deinit();
