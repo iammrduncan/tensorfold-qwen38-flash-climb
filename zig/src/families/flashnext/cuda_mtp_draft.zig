@@ -376,6 +376,8 @@ test "a draft at 65,536 tokens and 1,536-row chunks: the head's cache whole, sav
     try std.testing.expectEqual(head + buffers + half, Draft.bytes(cap, draft_n, rows, .half));
     try std.testing.expectEqual(@as(usize, 356_905_472), Draft.bytes(cap, draft_n, rows, .full));
     try std.testing.expectEqual(@as(usize, 280_191_488), Draft.bytes(cap, draft_n, rows, .half));
+    try std.testing.expect(Draft.bytes(cap, draft_n, 4096, .full) < 2 << 30);
+    try std.testing.expect(Draft.bytes(cap, draft_n, 4096, .half) < 2 << 30);
     // with the stream's own caches at half the heads
     try std.testing.expectEqual(@as(usize, 1_395_069_440), sizes.seqBytes(cap, .half) + Draft.bytes(cap, draft_n, rows, .half));
 }
