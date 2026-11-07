@@ -7,6 +7,9 @@ const embed = @import("cuda_embed.zig");
 const hc = @import("cuda_hc.zig");
 const ple_pool = @import("cuda_ple_pool.zig");
 const ple_reader = @import("cuda_ple_reader.zig");
+const cached = @import("cuda_ple_cached.zig");
+const prefetch = @import("cuda_ple_prefetch.zig");
+pub const Ahead = prefetch.Ahead;
 const ple_fp8 = @import("cuda_ple_fp8.zig");
 
 const golden: u64 = 0x9E3779B97F4A7C15;
@@ -349,6 +352,8 @@ pub const Ngram = struct {
     readers: [max_shards]ple_reader.Reader = undefined,
     read_mode: ple_reader.Mode = .mmap,
     warm_ahead: bool = false,
+    reader: ?*cached.Reader = null,
+    ahead_thread: ?std.Thread = null,
     pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
     warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
 
@@ -378,6 +383,7 @@ pub const Ngram = struct {
         const modelopt = wm.contains(first);
         g.format = if (modelopt) try ple_fp8.format(gpa, io, model_dir, wm, first) else .mlx;
         if (modelopt) g.read_mode = try ple_reader.mode(if (std.c.getenv("TF_FLASHNEXT_PLE_IO")) |v| std.mem.span(v) else null);
+        if (g.format == .nvfp4 and cached.mappedOn()) g.read_mode = .mmap;
         g.warm_ahead = @import("cuda_ple_ahead.zig").enabled(if (std.c.getenv("TF_FLASHNEXT_WARM_AHEAD")) |v| std.mem.span(v) else null);
         g.scale = switch (g.format) {
             .mlx => try tableScale(gpa, io, model_dir, wm),
@@ -424,15 +430,23 @@ pub const Ngram = struct {
             }
         }
         g.pool = try ple_pool.Pool.create(gpa, io);
+        if (g.format == .nvfp4 and cached.preadOn()) g.openReader(io) catch |err| {
+            std.debug.print("warning: flashnext: cached n-gram reader unavailable: {t}\n", .{err});
+        };
         return g;
     }
 
     pub fn deinit(g: *Ngram) void {
+        if (g.ahead_thread) |th| th.join();
+        if (g.reader) |r| r.destroy();
         g.waitWarm();
         if (g.pool) |p| p.destroy();
         for (g.files.items) |*o| o.close(g.gpa);
         g.files.deinit(g.gpa);
     }
+
+    pub const openReader = prefetch.open;
+    pub const aheadChunk = prefetch.chunk;
 
     /// Values a row's embedding holds (heads x head width).
     pub fn width(g: *const Ngram) usize {
@@ -482,7 +496,9 @@ pub const Ngram = struct {
             const row = out[i * dh ..][0..dh];
             switch (g.format) {
                 .mlx => try embed.dequant(g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, row),
-                .nvfp4, .fp8 => if (g.read_mode == .pread)
+                .nvfp4, .fp8 => if (g.format == .nvfp4 and g.reader != null)
+                    try prefetch.fill(g, ids[i], loc.shard, loc.local, row)
+                else if (g.read_mode == .pread)
                     try g.readers[loc.shard].read(g.gpa, loc.local, row)
                 else if (g.format == .fp8)
                     try g.tables8[loc.shard].gather(&.{loc.local}, row)
@@ -574,13 +590,9 @@ test {
     _ = @import("cuda_ple_nvfp4_test.zig");
     _ = @import("cuda_ple_pool.zig");
     _ = @import("cuda_ple_pool_gather_test.zig");
-}
-
-test {
     _ = @import("cuda_ple_gather.zig");
-}
-
-test {
+    _ = @import("cuda_ple_cached_test.zig");
+    _ = @import("cuda_prompt_chunks.zig");
     _ = ple_reader;
     _ = ple_fp8;
     _ = @import("cuda_ple_ahead.zig");

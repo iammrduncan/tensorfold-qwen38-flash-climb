@@ -11,6 +11,7 @@ const plan = @import("cuda_mtp_plan.zig");
 const roll = @import("cuda_mtp_roll.zig");
 const pieces = @import("cuda_mtp_pieces.zig");
 const draw = @import("cuda_mtp_draw.zig");
+const ple = @import("cuda_ple.zig");
 
 /// One group of lanes in the batched head's pass: the lanes' drafts, their rows and whether the head scores.
 const Group = struct {
@@ -81,6 +82,8 @@ pub fn Ops(comptime Tri: type) type {
         tri: Tri,
         h: *Head,
         main: ?Main = null,
+
+        ahead: ?*ple.Ahead = null,
 
         const Self = @This();
 
@@ -185,6 +188,7 @@ pub fn Ops(comptime Tri: type) type {
         pub fn draft(o: Self, d: *Draft, next: []const u32, rows: u64, position: u64, count: usize, sm: ?Sampling, confidence: f64, out: *Chain) !void {
             out.n = 0;
             try o.absorb(d, next, rows, count > 0);
+            if (o.ahead) |a| a.flush();
             var stop: mtp.Stop = .{ .c = confidence };
             var j: usize = 0;
             while (j < @min(count, max_chain)) : (j += 1) {
@@ -194,12 +198,15 @@ pub fn Ops(comptime Tri: type) type {
                 out.tokens[out.n] = got.token;
                 out.probs[out.n] = got.prob;
                 out.n += 1;
+                if (o.ahead) |a| a.push(0, got.token);
                 if (!t.more) break;
                 if (j + 1 < count) {
                     try o.forwardHead(d, &.{got.token}, d.out.ptr, true);
+                    if (o.ahead) |a| a.flush();
                     d.drafted += 1;
                 }
             }
+            if (o.ahead) |a| a.flush();
         }
 
         /// forwardHead over several drafts in one pass, a lane each: every row's ops and sums as a lone forwardHead's.
@@ -284,6 +291,7 @@ pub fn Ops(comptime Tri: type) type {
                 }
             }
             try o.forwardHeadMany(ds, nexts, rows, true);
+            if (o.ahead) |a| a.flush();
             var act: [max_lanes]usize = undefined;
             var n_act: usize = 0;
             for (counts, 0..) |c, i| if (c > 0) {
@@ -321,6 +329,7 @@ pub fn Ops(comptime Tri: type) type {
                     out.tokens[out.n] = got.token;
                     out.probs[out.n] = got.prob;
                     out.n += 1;
+                    if (o.ahead) |a| a.push(i, got.token);
                     if (!t.more) continue;
                     if (j + 1 < @min(counts[i], max_chain)) {
                         step_ds[n_step] = ds[i];
@@ -336,6 +345,7 @@ pub fn Ops(comptime Tri: type) type {
                     try o.forwardHeadMany(step_ds[0..n_step], step_nexts[0..n_step], step_rows[0..n_step], true);
                     for (step_ds[0..n_step]) |d| d.drafted += 1;
                 }
+                if (o.ahead) |a| a.flush();
                 n_act = next_act;
             }
             _ = n_l;
