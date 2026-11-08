@@ -368,38 +368,47 @@ pub fn Pass(comptime Tri: type) type {
                 for (self.lanes, 0..) |l, i| {
                     self.seq = l.seq;
                     self.pos0 = l.pos;
-                    try self.attnRows(lw, ai, pa + row0 * pn * 2, l.rows, .{ .pos = s.pos + i * 16, .q = s.q + row0 * h.q * head_dim * 2, .iq = s.iq + row0 * index_heads * index_dim * 2, .ao = s.ao + row0 * h.q * head_dim * 2 });
+                    try self.attnRows(lw, ai, pa + row0 * pn * 2, l.rows, .{ .pos = s.pos + i * 16, .q = s.q + row0 * h.q * head_dim * 2, .iq = s.iq + row0 * index_heads * index_dim * 2, .ao = s.ao + row0 * h.q * head_dim * 2 }, true);
                     row0 += l.rows;
                 }
-            } else try self.attnRows(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
+            } else try self.attnRows(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao }, true);
             const gated = if (keep.gated != 0) keep.gated else s.gated;
             try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
             self.out_slices = try split_lane.out(self, gated, s.gxs_attn, lw);
+        }
+
+        /// Project a head prompt piece and populate its attention cache without query-side results.
+        pub fn attnCacheBlock(self: *Self, lw: *const Layer, ai: usize) !void {
+            const s = self.s;
+            const n = self.rows;
+            const pa = s.proj;
+            _ = try self.lane(s.mixed, s.xsm, lw.proj, pa, s.dummy, n, 1);
+            try self.attnRows(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao }, false);
         }
 
         /// Where attnRows reads its rows' positions (16 bytes apart) and writes queries, indexer queries and outputs.
         const RowsAt = struct { pos: u64, q: u64, iq: u64, ao: u64 };
 
         /// `n` rows of self.seq from self.pos0: rope, cache writes and pooling, then scores, selection and attention.
-        fn attnRows(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt) !void {
+        fn attnRows(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt, query_results: bool) !void {
             const s = self.s;
             const h = lw.heads;
             const qr = h.q * head_dim * 2; // a row's queries, and its attention output
             const kc = self.seq.kc[ai].ptr;
             const vc = self.seq.vc[ai].ptr;
+            const pg = self.seq.pg;
+            const fp8 = self.seq.kv == .fp8;
             const ikc = self.seq.ikc[ai].ptr;
             const pooled = self.seq.pooled[ai].ptr;
-            const pg = self.seq.pg;
             // --kv-cache fp8: the same writes into e4m3 rows (cuda_kv.zig); the reads below take the matching kernels
-            const fp8 = self.seq.kv == .fp8;
             if (fp8 and pg.pt != 0) return error.Fp8KvPaged;
             if (self.seq.media) |m| {
                 if (fp8) try m.attnKv8(self.stream, pa, at.pos, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, eps, n, h) else try m.attn(self.stream, pa, at.pos, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, eps, n, h, pg);
             } else if (fp8) {
                 try self.tri.attnPrepKv8(pa, at.pos, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, eps, n, h);
             } else try self.tri.attnPrep(pa, at.pos, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, at.q, kc, vc, at.iq, ikc, s.dummy, s.dummy, eps, n, 0, h, pg);
-            // attention.qsa_pool for the blocks these rows complete, then each block of rows' scores and attention
             if (self.seq.media) |m| try m.pooled(self.stream, ikc, pooled, at.pos, lw.ik_scale.ptr, s.inv, eps, n, pg) else try self.tri.qsaPool(ikc, pooled, at.pos, lw.ik_scale.ptr, s.inv, eps, n, pg);
+            if (!query_results) return;
             const nb = scoreStride(self.seq.cap);
             // prompt rows: selections for up to fused_rows rows, then one fused launch (chunks merged in the program)
             const fused = n > att_rows and self.tri.fusedAttentionOwned();

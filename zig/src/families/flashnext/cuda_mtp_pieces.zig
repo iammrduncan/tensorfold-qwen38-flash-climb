@@ -48,6 +48,7 @@ pub fn Piece(comptime O: type, comptime P: type) type {
             // the layer: attention over the head's own cache, its experts
             try pp.writeback(0, m);
             try pp.readout(hh.layer.attn_hc, 0, m);
+            if (!r.last) return pp.attnCacheBlock(&hh.layer, 0);
             try pp.attnBlock(&hh.layer, 0);
             try t.hcWriteback(ps.h, ps.h, ps.pss, ps.part, "*fp32", ps.inj, ps.dummy, "*bf16", ps.dummy, "*bf16", m * dims, m, dims, streams, 4, 1, 1, pp.out_slices);
             // the cache is written; only the call's last row reaches d.out, so the experts run on it alone
