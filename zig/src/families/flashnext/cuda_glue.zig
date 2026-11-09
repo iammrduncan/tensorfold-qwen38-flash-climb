@@ -34,6 +34,7 @@ pub const Pg = extern struct { pt: u64 = 0, ps: i64 = 0, ptok: c_int = 0 };
 const Fns = struct {
     wb0: cuda.Function,
     wb_moe: cuda.Function,
+    wb_moe_sh: cuda.Function,
     wb_slices: cuda.Function,
     // each writeback with fn_hc_normalize in one block a row (2560 columns, 4 streams): the same bits
     wbn0: cuda.Function,
@@ -136,6 +137,7 @@ pub const Glue = struct {
         g.f = .{
             .wb0 = try g.hc.function("fn_hc_writeback0"),
             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
+            .wb_moe_sh = try g.hc.function("fn_hc_writeback_moe_sh"),
             .wb_slices = try g.hc.function("fn_hc_writeback_slices"),
             .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
             .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
@@ -540,7 +542,7 @@ pub const Glue = struct {
         }
     }
 
-    /// Mode 0: the streams' sums; 2: the MoE slots (fp32 y and weights) written back; 4: `world` fp32 K slices.
+    /// Mode 0: sums; 2: MoE slots; 3: routed slots plus the shared output in place; 4: `world` fp32 K slices.
     pub fn hcWriteback(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
         if (dims % 256 != 0 or streams > 8) return error.RowShape;
         var a: cuda.Args = .{};
@@ -555,6 +557,11 @@ pub const Glue = struct {
                 ptrs(&a, &.{ h, hout, pss, inj, y, wts });
                 ints(&a, &.{ dims, streams, topk, slots });
                 try go(g.f.wb_moe, s, grid, 256, 0, &a);
+            },
+            3 => {
+                ptrs(&a, &.{ h, hout, pss, branch, inj, y, wts });
+                ints(&a, &.{ dims, streams, topk, slots });
+                try go(g.f.wb_moe_sh, s, grid, 256, 0, &a);
             },
             4 => {
                 ptrs(&a, &.{ h, hout, pss, branch, inj });

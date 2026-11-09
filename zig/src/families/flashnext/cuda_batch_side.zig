@@ -2,6 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
+const knobs = @import("cuda_knobs.zig");
 
 const dims = wt.dims;
 const slots = wt.slots;
@@ -35,29 +36,32 @@ pub const Side = struct {
 };
 
 /// The shared expert over the pass's `n` rows on `st`: gate and up from the MoE input, SwiGLU, down, into y's slot.
-pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize, direct_shared: bool) !void {
     const s = pass.s;
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, moe_w);
     try pass.k.nativeMatmul(st, s.shared_act, moe_w, n, native.shared[2].native.?, s.shared_out, s.native_part, .f32);
-    try glue.sharedScatter(st, s.shared_out, s.y, n, dims, slots);
+    const direct = direct_shared and pass.hooks.prompt and knobs.sharedDirect() and
+        (pass.hooks.logits == .none or pass.hooks.streams != 0) and pass.hooks.moe_add == null and
+        pass.m.pocket == null and native.world == 1;
+    if (direct) pass.shared_direct = true else try glue.sharedScatter(st, s.shared_out, s.y, n, dims, slots);
 }
 
 /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.
-pub fn fork(pass: anytype, native: anytype, n: usize) !?Side {
+pub fn fork(pass: anytype, native: anytype, n: usize, direct_shared: bool) !?Side {
     const x = pass.s.side orelse return null;
     if (native.rank != 0 or native.world != 1 or pass.hooks.prompt) return null;
     try x.fork.record(pass.stream);
     try x.stream.wait(x.fork);
-    try run(pass, x.stream, native, n);
+    try run(pass, x.stream, native, n, direct_shared);
     try x.join.record(x.stream);
     return x;
 }
 
 /// After the routed experts: the forked shared expert joined, or run here on rank 0 as before.
-pub fn join(pass: anytype, side: ?Side, native: anytype, n: usize) !void {
+pub fn join(pass: anytype, side: ?Side, native: anytype, n: usize, direct_shared: bool) !void {
     if (side) |x| return pass.stream.wait(x.join);
-    if (native.rank == 0) try run(pass, pass.stream, native, n);
+    if (native.rank == 0) try run(pass, pass.stream, native, n, direct_shared);
 }

@@ -12,7 +12,7 @@ const experts_n = wt.experts_n;
 const slots = wt.slots;
 
 /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
-pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
+pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, direct_shared: bool) !void {
     const s = self.s;
     const owned = &native.experts;
     // the rank's experts and one skip id past them (the shared slot at world 1; every other rank's pick at --tp)
@@ -20,7 +20,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     const skip: i32 = @intCast(owned.count);
     const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
     if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, pairs * dims * 4, self.stream.handle), "cuMemsetD8Async");
-    const side = try shared.fork(self, native, n);
+    const side = try shared.fork(self, native, n, direct_shared);
     switch (owned.format) {
         .nvfp4 => {
             const pt = nvfp4_tile.size(n);
@@ -32,7 +32,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act),
         else => return error.UnsupportedQuantization,
     }
-    if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
+    if (side != null) try shared.join(self, side, native, n, direct_shared) else try @import("cuda_shared_split.zig").run(self, native, n);
     if (native.world != 1) {
         const collective = self.m.collective orelse return error.TensorParallelUnavailable;
         try collective.sum(self.stream, s.y, pairs * dims);

@@ -1,0 +1,26 @@
+//! Prompt-only switches for the HC2 and shared-direct paths carried from recipe patch 0014.
+const std = @import("std");
+
+/// Enable the fused native prompt read-out only when the recipe opts in.
+pub fn promptHc2() bool {
+    const value = std.c.getenv("TF_FLASHNEXT_PROMPT_HC2") orelse return false;
+    return std.mem.eql(u8, std.mem.span(value), "1");
+}
+
+/// The down/up HC2 kernels' CTA tile; zero leaves their row-count selector on auto.
+pub fn hc2Tile(name: [:0]const u8) usize {
+    const value = std.c.getenv(name) orelse return 0;
+    return std.fmt.parseInt(usize, std.mem.span(value), 10) catch 0;
+}
+
+/// Rows below this threshold keep the existing read-out's better small-batch occupancy.
+pub fn hc2MinRows() usize {
+    const value = std.c.getenv("TF_FLASHNEXT_HC2_MIN") orelse return 768;
+    return std.fmt.parseInt(usize, std.mem.span(value), 10) catch 768;
+}
+
+/// Enable direct use of the shared expert output in prompt writeback.
+pub fn sharedDirect() bool {
+    const value = std.c.getenv("TF_FLASHNEXT_PROMPT_SHARED_DIRECT") orelse return false;
+    return std.mem.eql(u8, std.mem.span(value), "1");
+}

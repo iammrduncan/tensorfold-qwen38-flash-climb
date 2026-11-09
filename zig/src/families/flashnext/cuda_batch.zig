@@ -10,6 +10,7 @@ const load = @import("cuda_prompt_load.zig");
 const parts = @import("cuda_batch_state.zig");
 const late = @import("cuda_batch_late.zig");
 const hc = @import("cuda_batch_hc.zig");
+const knobs = @import("cuda_knobs.zig");
 const batch_lanes = @import("cuda_batch_lanes.zig");
 const tiles = @import("cuda_tiles.zig");
 const tk = @import("cuda_tile_kernels.zig");
@@ -120,6 +121,8 @@ pub fn Pass(comptime Tri: type) type {
         prepared: bool = false,
         /// The pending write-back's branch sits in fp32 in moe_f32 (something added to it, or it is kept).
         pending_f32: bool = false,
+        /// The pending MoE branch uses the shared expert's fp32 output directly instead of a copy in y.
+        shared_direct: bool = false,
         /// This layer's out projection leaves part's other slices alone; its writeback adds the zero slice once.
         zero_slices: bool = false,
         /// stageWindow queued the pass's uploads (ids, positions, n-gram rows): it launches kernels alone (graphs).
@@ -184,7 +187,16 @@ pub fn Pass(comptime Tri: type) type {
             }
             const y = s.y + r0 * slots * dims * 4;
             const wts = s.wts + r0 * slots * 4;
+            if (self.shared_direct) {
+                self.shared_direct = false;
+                try self.tri.hcWriteback(h, h, pss, s.shared_out + r0 * dims * 4, "*fp32", inj, y, "*fp32", wts, "*fp32", rs, n, dims, streams, 3, 10, 11, 1);
+                return;
+            }
             try self.tri.hcWriteback(h, h, pss, dummy, "*bf16", inj, y, "*fp32", wts, "*fp32", rs, n, dims, streams, 2, 10, 11, 1);
+        }
+
+        fn hc2Eligible(self: *const Self, hc_w: HcW, n: usize, keep: HcKeep) bool {
+            return self.hooks.prompt and knobs.promptHc2() and n >= knobs.hc2MinRows() and tiles.nativeFused(hc_w) and std.meta.eql(keep, HcKeep{});
         }
 
         /// A read-out over rows [r0, r0 + n) of the streams: mixed and its group sums, and the inject gates.
@@ -201,6 +213,7 @@ pub fn Pass(comptime Tri: type) type {
             const norm = s.norm + r0 * wide * 2;
             const act = s.act + r0 * low * 2;
             const xs_act = s.xs_act + r0 * (low / 32) * 4;
+            if (self.hc2Eligible(hc_w, n, keep)) return tiles.readoutNative(self.tri, self.k, self.stream, self.s, hc_w, r0, n);
             if (hc_w.down.native != null) {
                 try self.tri.hcNormalize(h, pss, hc_w.scale.ptr, norm, eps, n, dims, streams);
                 return hc.readoutNative(self, hc_w, r0, n);
@@ -470,7 +483,7 @@ pub fn Pass(comptime Tri: type) type {
             try self.copy(keep.moe_wts, s.wts, pairs * 4);
             const e = experts_n + 1;
             const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
-            if (lw.native_experts) |*native| return moe_native.run(self, native, n, pairs, plan);
+            if (lw.native_experts) |*native| return moe_native.run(self, native, n, pairs, plan, keep.moe_branch == 0);
             if (n >= 64) {
                 // prompt rows on 64-pair factored tiles, expert_rows' bits
                 try self.k.router.route(self.stream, s.picks, pairs, e, tk.fexp_tile, plan);
@@ -554,7 +567,10 @@ pub fn Pass(comptime Tri: type) type {
                     if (self.pending != null) try self.writeback(0, n);
                     try self.pleBlock(lw, ids);
                 }
-                if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
+                if (self.hc2Eligible(lw.attn_hc, n, keep.attn_hc)) {
+                    try self.writeback(0, n);
+                    try tiles.readoutNative(self.tri, self.k, self.stream, self.s, lw.attn_hc, 0, n);
+                } else if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
                     try hc.readoutNative(self, lw.attn_hc, 0, n);
                 } else {
@@ -570,7 +586,10 @@ pub fn Pass(comptime Tri: type) type {
                 if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
                 const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
                 self.zero_slices = false;
-                if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
+                if (self.hc2Eligible(lw.mlp_hc, n, keep.mlp_hc)) {
+                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                    try tiles.readoutNative(self.tri, self.k, self.stream, self.s, lw.mlp_hc, 0, n);
+                } else if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
                     try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
                     try hc.readoutNative(self, lw.mlp_hc, 0, n);
                 } else {
