@@ -36,6 +36,12 @@ pub fn bytesFor(format: Kv, at: usize, head: bool, h: Heads) usize {
     return own + if (head) attnBytes(format, at, head_heads) else 0;
 }
 
+/// bytesFor with the head's cache (when `head_format` is not null) in its own format.
+pub fn bytesWith(format: Kv, head_format: ?Kv, at: usize, h: Heads) usize {
+    const own = wt.linear_n * (sizes.convBytes(h) + sizes.stateBytes(h)) + wt.attn_n * attnBytes(format, at, h) + tail_bytes;
+    return own + if (head_format) |f| attnBytes(f, at, head_heads) else 0;
+}
+
 /// One kept state; `head`: it holds the MTP head's cache over the same rows, which a drafting stream needs.
 pub const Snap = struct {
     rank_id: u64 = 0,
@@ -47,6 +53,8 @@ pub const Snap = struct {
     heads: Heads = .full,
     /// The format of the attention rows it holds (the engine's --kv-cache).
     kv: Kv = .bf16,
+    /// The format of the head's rows when it holds them.
+    head_kv: Kv = .bf16,
 };
 
 const Way = enum { save, restore };
@@ -64,13 +72,18 @@ pub fn order(at: usize, head: bool, h: Heads) Order {
 
 /// order with the attention rows (and the head's) in format `format`.
 pub fn orderFor(format: Kv, at: usize, head: bool, h: Heads) Order {
+    return orderWith(format, if (head) format else null, at, h);
+}
+
+/// order with an independently formatted head cache.
+pub fn orderWith(format: Kv, head_format: ?Kv, at: usize, h: Heads) Order {
     var o: [11]Piece = undefined;
     o[0] = .{ .layers = wt.linear_n, .n = sizes.convBytes(h) };
     o[1] = .{ .layers = wt.linear_n, .n = sizes.stateBytes(h) };
     o[2..6].* = attnOrder(format, wt.attn_n, at, h);
     o[6] = .{ .layers = 1, .n = tail_bytes };
-    if (head) o[7..11].* = attnOrder(format, 1, at, head_heads);
-    return .{ .p = o, .len = if (head) 11 else 7 };
+    if (head_format) |f| o[7..11].* = attnOrder(f, 1, at, head_heads);
+    return .{ .p = o, .len = if (head_format != null) 11 else 7 };
 }
 
 /// An attention cache's pieces for `at` rows: complete pooled blocks only (the rest pool again as later rows land).
@@ -89,8 +102,8 @@ fn attnOrder(format: Kv, layers: usize, at: usize, h: Heads) [4]Piece {
 fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way) !void {
     const dr = stream.d;
     var off: u64 = 0;
-    if (d) |h| if (h.kv != seq.kv) return error.KvFormat;
-    const o = orderFor(seq.kv, at, d != null, seq.heads);
+    const head_kv: ?Kv = if (d) |head| head.kv else null;
+    const o = orderWith(seq.kv, head_kv, at, seq.heads);
     var bufs: [11][]cuda.DeviceBuffer = undefined;
     bufs[0..7].* = .{ seq.conv, seq.state, seq.kc, seq.vc, seq.ikc, seq.pooled, (&seq.tail)[0..1] };
     if (d) |h| bufs[7..11].* = .{ (&h.kc)[0..1], (&h.vc)[0..1], (&h.ikc)[0..1], (&h.pooled)[0..1] };
@@ -124,17 +137,17 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
             off += p.n;
         }
     }
-    std.debug.assert(off == bytesFor(seq.kv, at, d != null, seq.heads));
+    std.debug.assert(off == bytesWith(seq.kv, head_kv, at, seq.heads));
 }
 
 /// A copy of `seq` (and of the head's cache, with `d`) as it stands after `seq.fed` tokens.
 pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft) !*Snap {
     const at = seq.fed;
     if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
-    if (d) |h| if (h.kv != seq.kv) return error.KvFormat;
+    const head_kv: Kv = if (d) |h| h.kv else .bf16;
     const snap = try gpa.create(Snap);
     errdefer gpa.destroy(snap);
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesFor(seq.kv, at, d != null, seq.heads)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv };
+    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesWith(seq.kv, if (d != null) head_kv else null, at, seq.heads)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv, .head_kv = head_kv };
     errdefer snap.buf.free();
     errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
     try move(stream, seq, d, snap.buf.ptr, at, .save);
@@ -148,6 +161,7 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
     if (!snap.heads.eql(seq.heads)) return error.SnapShape;
     if (snap.kv != seq.kv) return error.KvFormat;
     if (d) |h| if (!snap.head or snap.at > h.cap) return error.NoHeadState;
+    if (d) |h| if (h.kv != snap.head_kv) return error.NoHeadState;
     // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer
     try move(stream, seq, d, snap.buf.ptr, snap.at, .restore);
     try stream.synchronize();
@@ -232,4 +246,16 @@ test "a piece list moves exactly a state's bytes in either format, at either hea
             try std.testing.expectEqual(bytesFor(format, at, true, h), all);
         }
     };
+}
+
+test "a state can keep an independent bf16 head cache alongside fp8 model caches" {
+    for ([_]usize{ 0, 1, 4, 513, 262144 }) |at| {
+        try std.testing.expectEqual(bytesFor(.fp8, at, true, .full), bytesWith(.fp8, .fp8, at, .full));
+        try std.testing.expectEqual(bytesFor(.fp8, at, false, .full), bytesWith(.fp8, null, at, .full));
+        try std.testing.expectEqual(at * (2048 - 1056), bytesWith(.fp8, .bf16, at, .full) - bytesWith(.fp8, .fp8, at, .full));
+        const o = orderWith(.fp8, .bf16, at, .full);
+        var total: usize = 0;
+        for (o.p[0..o.len]) |p| total += p.layers * p.n;
+        try std.testing.expectEqual(bytesWith(.fp8, .bf16, at, .full), total);
+    }
 }

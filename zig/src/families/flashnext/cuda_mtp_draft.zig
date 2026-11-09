@@ -28,6 +28,16 @@ pub const best_bytes: usize = max_rows * 16 + max_rows * @import("cuda_mtp_draw.
 const sizes = @import("cuda_seq_bytes.zig");
 const Heads = @import("cuda_heads.zig").Heads;
 
+/// Choose a draft-head cache format without exceeding the full-window stream charge.
+/// TF_FLASHNEXT_HEAD_KV=fp8 forces the head to use the main cache format.
+pub fn headFormat(main: kv_format.Kv, cap: usize, window: usize, draft_n: usize, rows: usize, h: Heads) kv_format.Kv {
+    if (main == .bf16) return .bf16;
+    if (std.c.getenv("TF_FLASHNEXT_HEAD_KV")) |v| if (std.mem.eql(u8, std.mem.span(v), "fp8")) return main;
+    const used = prompt.seqBytesFor(main, cap, h) + Draft.bytesFor(.bf16, cap, draft_n, rows, h);
+    const charged = prompt.seqBytesFor(main, window, h) + Draft.bytesFor(main, window, draft_n, rows, h);
+    return if (used <= charged) .bf16 else main;
+}
+
 /// One draft and its temperature-1 probability under the head.
 pub const Pick = struct { token: u32, prob: f64 };
 
