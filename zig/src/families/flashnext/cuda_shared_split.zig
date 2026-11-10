@@ -2,8 +2,9 @@
 const wt = @import("cuda_prompt_wt.zig");
 const ops = @import("cuda_batch_ops.zig");
 const mixed = @import("cuda_mixed_experts.zig");
+const knobs = @import("cuda_knobs.zig");
 
-pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+pub fn run(self: anytype, native: *const mixed.Owned, n: usize, direct_shared: bool) !void {
     if (!native.split_shared and native.rank != 0) return;
     const s = self.s;
     const dims = wt.dims;
@@ -23,5 +24,8 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
     if (native.split_shared) {
         // Every routed slot and the peer's output columns stay at the zeros set before the expert launches.
         try ops.copyCols(self.k, self.stream, s.shared_out, dims, s.y + (wt.slots - 1) * dims * 4 + native.rank * dims * 2, wt.slots * dims * 2, dims, n);
-    } else try glue.sharedScatter(self.stream, s.shared_out, s.y, n, dims, wt.slots);
+    } else {
+        const direct = knobs.sharedDirectEligible(self, native, direct_shared);
+        if (direct) self.pending_shared_direct = true else try glue.sharedScatter(self.stream, s.shared_out, s.y, n, dims, wt.slots);
+    }
 }

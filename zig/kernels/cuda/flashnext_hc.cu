@@ -116,7 +116,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_moe(const __nv
     hc_writeback<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, 0, D, S, TOPK, SLOTS, 1);
 }
 
-extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_moe_sh(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_shared(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
                                                                          const __nv_bfloat16* INJ, const float* Y,
                                                                          const float* WTS, const float* SHARED, int D, int S, int TOPK,
                                                                          int SLOTS) {
@@ -200,6 +200,12 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm0(const __
 extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
     const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS) {
     hc_writeback_norm<2, 10, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_shared(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+    const __nv_bfloat16* INJ, const float* Y, const float* WTS, const float* SHARED, const float* SCALE, __nv_bfloat16* NORM,
+    float eps, int TOPK, int SLOTS) {
+    hc_writeback_norm<3, 10, 4>(H, HOUT, PSS, SHARED, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
 }
 
 extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,

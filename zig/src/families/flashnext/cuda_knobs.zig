@@ -25,6 +25,13 @@ pub fn sharedDirect() bool {
     return std.mem.eql(u8, std.mem.span(value), "1");
 }
 
+/// The scatter may be skipped only when this pass's writeback will consume the shared output directly.
+pub fn sharedDirectEligible(pass: anytype, native: anytype, enabled: bool) bool {
+    return enabled and pass.hooks.prompt and sharedDirect() and
+        (pass.hooks.logits == .none or pass.hooks.streams != 0) and pass.hooks.moe_add == null and
+        pass.m.pocket == null and native.world == 1;
+}
+
 /// TF_FLASHNEXT_GDN_LANES=1 batches late-logged shared-round DeltaNet lanes into three launches per layer.
 pub fn gdnLanes() bool {
     const v = std.c.getenv("TF_FLASHNEXT_GDN_LANES") orelse return false;

@@ -34,11 +34,12 @@ pub const Pg = extern struct { pt: u64 = 0, ps: i64 = 0, ptok: c_int = 0 };
 const Fns = struct {
     wb0: cuda.Function,
     wb_moe: cuda.Function,
-    wb_moe_sh: cuda.Function,
+    wb_shared: cuda.Function,
     wb_slices: cuda.Function,
     // each writeback with fn_hc_normalize in one block a row (2560 columns, 4 streams): the same bits
     wbn0: cuda.Function,
     wbn_moe: cuda.Function,
+    wbn_shared: cuda.Function,
     wbn_slices: cuda.Function,
     normalize: cuda.Function,
     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
@@ -137,10 +138,11 @@ pub const Glue = struct {
         g.f = .{
             .wb0 = try g.hc.function("fn_hc_writeback0"),
             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
-            .wb_moe_sh = try g.hc.function("fn_hc_writeback_moe_sh"),
+            .wb_shared = try g.hc.function("fn_hc_writeback_shared"),
             .wb_slices = try g.hc.function("fn_hc_writeback_slices"),
             .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
             .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
+            .wbn_shared = try g.hc.function("fn_hc_writeback_norm_shared"),
             .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
             .normalize = try g.hc.function("fn_hc_normalize"),
             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
@@ -530,6 +532,12 @@ pub const Glue = struct {
                 ints(&a, &.{ topk, slots });
                 try go(g.f.wbn_moe, s, grid, 256, 0, &a);
             },
+            3 => {
+                ptrs(&a, &.{ h, hout, pss, inj, y, wts, branch, scale, norm });
+                a.add(eps);
+                ints(&a, &.{ topk, slots });
+                try go(g.f.wbn_shared, s, grid, 256, 0, &a);
+            },
             4 => {
                 ptrs(&a, &.{ h, hout, pss, branch, inj });
                 a.add(@as(i64, @intCast(rs)));
@@ -559,9 +567,9 @@ pub const Glue = struct {
                 try go(g.f.wb_moe, s, grid, 256, 0, &a);
             },
             3 => {
-                ptrs(&a, &.{ h, hout, pss, branch, inj, y, wts });
+                ptrs(&a, &.{ h, hout, pss, inj, y, wts, branch });
                 ints(&a, &.{ dims, streams, topk, slots });
-                try go(g.f.wb_moe_sh, s, grid, 256, 0, &a);
+                try go(g.f.wb_shared, s, grid, 256, 0, &a);
             },
             4 => {
                 ptrs(&a, &.{ h, hout, pss, branch, inj });

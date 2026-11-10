@@ -41,6 +41,10 @@ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     }
     const y = s.y + r0 * slots * dims * 4;
     const wts = s.wts + r0 * slots * 4;
+    if (pass.pending_shared_direct) {
+        pass.pending_shared_direct = false;
+        return pass.tri.hcWritebackNorm(h, h, pss, s.shared_out + r0 * dims * 4, inj, y, wts, scale, norm, eps, rs, n, dims, streams, 3, 10, 11, 1);
+    }
     try pass.tri.hcWritebackNorm(h, h, pss, dummy, inj, y, wts, scale, norm, eps, rs, n, dims, streams, 2, 10, 11, 1);
 }
 

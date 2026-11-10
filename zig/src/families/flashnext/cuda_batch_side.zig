@@ -60,10 +60,8 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize, direct_sha
     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, moe_w);
     try pass.k.nativeMatmul(st, s.shared_act, moe_w, n, native.shared[2].native.?, s.shared_out, s.native_part, .f32);
-    const direct = direct_shared and pass.hooks.prompt and knobs.sharedDirect() and
-        (pass.hooks.logits == .none or pass.hooks.streams != 0) and pass.hooks.moe_add == null and
-        pass.m.pocket == null and native.world == 1;
-    if (direct) pass.shared_direct = true else try glue.sharedScatter(st, s.shared_out, s.y, n, dims, slots);
+    const direct = knobs.sharedDirectEligible(pass, native, direct_shared);
+    if (direct) pass.pending_shared_direct = true else try glue.sharedScatter(st, s.shared_out, s.y, n, dims, slots);
 }
 
 /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.

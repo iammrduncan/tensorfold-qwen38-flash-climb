@@ -122,7 +122,7 @@ pub fn Pass(comptime Tri: type) type {
         /// The pending write-back's branch sits in fp32 in moe_f32 (something added to it, or it is kept).
         pending_f32: bool = false,
         /// The pending MoE branch uses the shared expert's fp32 output directly instead of a copy in y.
-        shared_direct: bool = false,
+        pending_shared_direct: bool = false,
         /// This layer's out projection leaves part's other slices alone; its writeback adds the zero slice once.
         zero_slices: bool = false,
         /// stageWindow queued the pass's uploads (ids, positions, n-gram rows): it launches kernels alone (graphs).
@@ -187,8 +187,8 @@ pub fn Pass(comptime Tri: type) type {
             }
             const y = s.y + r0 * slots * dims * 4;
             const wts = s.wts + r0 * slots * 4;
-            if (self.shared_direct) {
-                self.shared_direct = false;
+            if (self.pending_shared_direct) {
+                self.pending_shared_direct = false;
                 try self.tri.hcWriteback(h, h, pss, s.shared_out + r0 * dims * 4, "*fp32", inj, y, "*fp32", wts, "*fp32", rs, n, dims, streams, 3, 10, 11, 1);
                 return;
             }
