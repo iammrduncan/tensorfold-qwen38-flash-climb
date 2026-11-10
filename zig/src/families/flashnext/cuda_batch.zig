@@ -286,6 +286,8 @@ pub fn Pass(comptime Tri: type) type {
             } else if (self.lanes.len == 0) {
                 try self.gdnFront(g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                 try self.gdnChain(g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
+            } else if (try self.gdnLanesBatched(lw, layer, li, h, pw, cd)) {
+                // each late-logged lane's front, chain and window shift run in one launch for the shared round
             } else {
                 // shared rounds: each lane's rows kept, fronted and chained on its own conv window and state
                 var row0: usize = 0;
@@ -312,6 +314,59 @@ pub fn Pass(comptime Tri: type) type {
             if (!fused) try gdn_fused.norm(g.norm, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
             if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
             self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
+        }
+
+        /// Batch shared-round lanes when every lane has the late-row state needed by the fused front and chain kernels.
+        fn gdnLanesBatched(self: *Self, lw: *const Layer, layer: usize, li: usize, h: Heads, pw: usize, cd: usize) !bool {
+            if (!knobs.gdnLanes() or !h.eql(.full) or self.lanes.len > gdn.lanes_max) return false;
+            for (self.lanes) |l| {
+                const kp = l.keep orelse return false;
+                const lk = kp.layers[layer];
+                if (lk.log == 0 or lk.log_ctl == 0 or lk.proj == 0 or lk.hist == 0 or lk.proj % 4 != 0) return false;
+            }
+            const s = self.s;
+            var tab: gdn.Lanes = std.mem.zeroes(gdn.Lanes);
+            var row0: usize = 0;
+            var max_rows: usize = 0;
+            for (self.lanes, 0..) |l, i| {
+                const lk = l.keep.?.layers[layer];
+                const st = l.seq.state[li].ptr;
+                const qoff = row0 * h.nk * gdn.dk * 4;
+                const yoff = row0 * h.valueDim() * 4;
+                tab.lane[i] = .{
+                    .proj = s.proj + row0 * pw * 2,
+                    .conv = l.seq.conv[li].ptr,
+                    .proj_save = lk.proj,
+                    .hist_save = lk.hist,
+                    .qn = s.gq + qoff,
+                    .log = lk.log,
+                    .ctl = lk.log_ctl,
+                    .state_in = st,
+                    .state_out = if (lk.state_out != 0) lk.state_out else st,
+                    .ys = s.ys + yoff,
+                    .rows = @intCast(l.rows),
+                };
+                row0 += l.rows;
+                max_rows = @max(max_rows, l.rows);
+            }
+            tab.count = @intCast(self.lanes.len);
+            tab.max_rows = @intCast(max_rows);
+            const z: u32 = @intCast(self.lanes.len);
+            var f: cuda.Args = .{};
+            f.add(tab);
+            f.add(lw.cw.ptr);
+            f.add(lw.a_log.ptr);
+            f.add(lw.dt.ptr);
+            try cuda.launch.launch(self.k.front_lanes, .{ .grid = .{ .x = @intCast(max_rows), .y = h.nk + h.nv, .z = z }, .block = .{ .x = 256 } }, self.stream, &f);
+            var a: cuda.Args = .{};
+            a.add(tab);
+            try cuda.launch.launch(self.k.chain_lanes, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16, .z = z }, .block = .{ .x = 128 } }, self.stream, &a);
+            var sh: cuda.Args = .{};
+            sh.add(tab);
+            sh.add(cint(gdn.taps - 1));
+            sh.add(cint(cd));
+            try cuda.launch.launch(self.k.shift_lanes, .{ .grid = .{ .x = @intCast(cdiv(cd, 256)), .y = z }, .block = .{ .x = 256 } }, self.stream, &sh);
+            return true;
         }
 
         /// fn_gdn_front over `rows` projection rows after the conv window `conv`.

@@ -8,6 +8,16 @@ const dims = wt.dims;
 const slots = wt.slots;
 const moe_w = wt.moe_w;
 
+fn highPriority() bool {
+    const v = std.c.getenv("TF_FLASHNEXT_SHARED_SIDE_PRIO") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "high");
+}
+
+fn poison() bool {
+    const v = std.c.getenv("TF_FLASHNEXT_SHARED_SIDE_POISON") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
 /// On by default: its slot rows of y are apart from the routed experts', so the bits match; =0 runs it after them.
 pub fn on() bool {
     const v = std.c.getenv("TF_FLASHNEXT_SHARED_SIDE") orelse return true;
@@ -21,7 +31,7 @@ pub const Side = struct {
     join: cuda.Event,
 
     pub fn init(d: *const cuda.Driver) !Side {
-        var st = try cuda.Stream.init(d, true);
+        var st = if (highPriority()) try cuda.Stream.initPriority(d, .highest) else try cuda.Stream.init(d, true);
         errdefer st.deinit();
         var f = try cuda.Event.init(d, false);
         errdefer f.deinit();
@@ -39,6 +49,13 @@ pub const Side = struct {
 pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize, direct_shared: bool) !void {
     const s = pass.s;
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+    if (poison() and st.handle != pass.stream.handle) {
+        const d = st.d;
+        inline for (.{ .{ s.shared_gate, n * moe_w * 2 }, .{ s.shared_up, n * moe_w * 2 }, .{ s.shared_act, n * moe_w * 2 }, .{ s.shared_out, n * dims * 4 } }) |b| {
+            try d.check(d.api.cuMemsetD8Async(b[0], 0xff, b[1], st.handle), "cuMemsetD8Async");
+        }
+        if (s.native_part != 0) try d.check(d.api.cuMemsetD8Async(s.native_part, 0xff, 8 * n * dims * 4, st.handle), "cuMemsetD8Async");
+    }
     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, moe_w);

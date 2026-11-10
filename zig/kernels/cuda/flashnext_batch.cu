@@ -127,6 +127,70 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
     gdn_front<16, 48, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
+// Lane-batched shared verification, using v1.2.3's packed late-row log.
+namespace fn_gdn_lanes {
+constexpr int MAX_LANES = 8;
+constexpr int LOG_ROWS = 48;
+struct Lane {
+    const __nv_bfloat16* proj;
+    __nv_bfloat16* conv;
+    __nv_bfloat16* proj_save;
+    __nv_bfloat16* hist_save;
+    float* qn;
+    float* log;
+    const unsigned* ctl;
+    float* state_in;
+    float* state_out;
+    float* ys;
+    int rows;
+};
+struct Lanes { Lane lane[MAX_LANES]; int count; int max_rows; };
+}
+
+static __device__ __forceinline__ void gdn_rows_late(const float*, const float*, const unsigned*, int, int,
+                                                      float*, float*, int, float*);
+
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_lanes(
+        const __grid_constant__ fn_gdn_lanes::Lanes L, const __nv_bfloat16* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias) {
+    using namespace fn_gdn;
+    const auto& l = L.lane[blockIdx.z];
+    if (blockIdx.x >= l.rows) return;
+    constexpr int PW = G<16, 48>::PW;
+    if (l.proj_save != nullptr) {
+        const unsigned total = (unsigned)l.rows * (PW / 2);
+        const unsigned per = (total + (unsigned)l.rows * gridDim.y - 1) / ((unsigned)l.rows * gridDim.y);
+        const unsigned b = blockIdx.x * gridDim.y + blockIdx.y;
+        const unsigned lo = b * per, hi = min(lo + per, total);
+        const unsigned* src = reinterpret_cast<const unsigned*>(l.proj);
+        unsigned* dst = reinterpret_cast<unsigned*>(l.proj_save);
+        for (unsigned i = lo + threadIdx.x; i < hi; i += blockDim.x) dst[i] = src[i];
+    }
+    float* vl = l.log + (size_t)fn_gdn_lanes::LOG_ROWS * NK * DK;
+    gdn_front<NK, NV, true>(l.proj, l.conv, cw, a_log, dt_bias, l.qn, l.log, vl,
+                            vl + (size_t)fn_gdn_lanes::LOG_ROWS * NV * DV, l.ctl, fn_gdn_lanes::LOG_ROWS);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late_lanes(const __grid_constant__ fn_gdn_lanes::Lanes L) {
+    const auto& l = L.lane[blockIdx.z];
+    gdn_rows_late(l.qn, l.log, l.ctl, fn_gdn_lanes::LOG_ROWS, 12, l.state_in, l.state_out, l.rows, l.ys);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_shift_window_lanes(const __grid_constant__ fn_gdn_lanes::Lanes L, int taps, int c) {
+    using namespace fn_gdn;
+    const auto& l = L.lane[blockIdx.y];
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= c) return;
+    __nv_bfloat16 next[16];
+    for (int j = 0; j < taps; ++j) {
+        const int src = j + l.rows;
+        next[j] = src < taps ? l.conv[(long long)src * c + ch] : l.proj[(long long)(src - taps) * G<16,48>::PW + ch];
+    }
+    if (l.hist_save != nullptr)
+        for (int j = 0; j < taps; ++j) l.hist_save[(long long)j * c + ch] = l.conv[(long long)j * c + ch];
+    for (int j = 0; j < taps; ++j) l.conv[(long long)j * c + ch] = next[j];
+}
+
 // fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
 extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,

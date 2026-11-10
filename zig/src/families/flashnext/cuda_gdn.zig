@@ -16,6 +16,14 @@ pub const proj_width: usize = conv_dim + nv * dv + 2 * nv;
 pub const value_dim: usize = nv * dv;
 pub const groups: usize = value_dim / qmm.group;
 
+/// One lane of a shared verification round for flashnext_batch's lane kernels.
+pub const Lane = extern struct {
+    proj: u64, conv: u64, proj_save: u64, hist_save: u64, qn: u64, log: u64, ctl: u64,
+    state_in: u64, state_out: u64, ys: u64, rows: c_int,
+};
+pub const lanes_max = 8;
+pub const Lanes = extern struct { lane: [lanes_max]Lane, count: c_int, max_rows: c_int };
+
 const symbol: [:0]const u8 = "flashnext_gdn_chain";
 
 const toBf16 = @import("core").bf16_round.bits;

@@ -59,6 +59,9 @@ pub const Kernels = struct {
     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
     front_log: cuda.Function,
     chain_late: cuda.Function,
+    front_lanes: cuda.Function,
+    chain_lanes: cuda.Function,
+    shift_lanes: cuda.Function,
     /// A rolled-back lane's conv windows and n-gram tail in one launch (pending rows).
     late_roll: cuda.Function,
     sum: cuda.Function,
@@ -115,6 +118,9 @@ pub const Kernels = struct {
         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
         k.front_log = try k.batch.function("fn_gdn_front_log");
         k.chain_late = try k.batch.function("fn_gdn_rows_late");
+        k.front_lanes = try k.batch.function("fn_gdn_front_lanes");
+        k.chain_lanes = try k.batch.function("fn_gdn_rows_late_lanes");
+        k.shift_lanes = try k.batch.function("fn_shift_window_lanes");
         k.late_roll = try k.batch.function("fn_late_roll");
         return k;
     }

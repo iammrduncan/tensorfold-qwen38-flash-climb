@@ -24,3 +24,9 @@ pub fn sharedDirect() bool {
     const value = std.c.getenv("TF_FLASHNEXT_PROMPT_SHARED_DIRECT") orelse return false;
     return std.mem.eql(u8, std.mem.span(value), "1");
 }
+
+/// TF_FLASHNEXT_GDN_LANES=1 batches late-logged shared-round DeltaNet lanes into three launches per layer.
+pub fn gdnLanes() bool {
+    const v = std.c.getenv("TF_FLASHNEXT_GDN_LANES") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
