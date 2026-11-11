@@ -136,6 +136,8 @@ pub const Engine = struct {
     pockets: pocket.Pockets = .{},
     /// During a round of taught and untaught streams: its rows' pocket scales (0 on an untaught row); 0: none.
     taught_rows: u64 = 0,
+    /// MTP prompt rows queued until their draft cache is consumed.
+    mtp_deferred: @import("cuda_mtp_stage.zig").Buffer = .{},
     /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
     kv: kv_format.Kv = .bf16,
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
@@ -150,6 +152,7 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         e.gpa = gpa;
+        e.mtp_deferred = .{ .gpa = gpa };
         e.io = io;
         e.driver = driver;
         e.stream = stream;
@@ -231,6 +234,7 @@ pub const Engine = struct {
         e.pockets.deinit();
         if (e.batch_s) |*bs| bs.free(e.gpa);
         if (e.scores) |*b| b.free();
+        e.mtp_deferred.deinit();
         e.batch_k.deinit();
         e.ngram.deinit();
         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
@@ -419,7 +423,7 @@ pub const Engine = struct {
             try p.chunk(ids[at..][0..n], seq.fed + at, if (last and hooks.logits != .none and hooks.host_logits) seq.logits else null);
             at += n;
         }
-        if (hooks.logits == .none) try e.complete();
+        if (hooks.logits == .none and !(hooks.prompt and hooks.streams != 0)) try e.complete();
         seq.fed += ids.len;
     }
     /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).

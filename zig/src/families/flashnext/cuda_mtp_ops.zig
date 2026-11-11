@@ -104,7 +104,7 @@ pub fn Ops(comptime Tri: type) type {
             const last = stop == ids.len;
             try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true });
             const head_to = @min(stop, ids.len - 1);
-            if (head_to > at) try o.forwardHead(d, ids[at + 1 .. head_to + 1], d.streams.ptr, false);
+            if (head_to > at) try o.forwardHeadDeferred(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
             if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;
         }
 
@@ -121,6 +121,59 @@ pub fn Ops(comptime Tri: type) type {
 
         /// The head over `next.len` rows of streams `rows`: cache at d.len, last row in d.out, scores in d.dlogits.
         pub fn forwardHead(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool) !void {
+            try o.flushDeferred(d);
+            return o.forwardHeadImpl(d, next, rows, scores);
+        }
+
+        /// Queue prompt head inputs in the engine buffer; replay overflow inline.
+        fn forwardHeadDeferred(o: Self, d: *Draft, next: []const u32, rows: u64) !void {
+            const b = &o.e.mtp_deferred;
+            if (next.len == 0) return;
+            if (d.pg.pt != 0 or b.storage == null or b.cap == 0) return o.forwardHeadImpl(d, next, rows, false);
+            if (b.owner) |owner| if (owner != d.kc.ptr) return o.forwardHeadImpl(d, next, rows, false);
+            if (d.len + next.len > d.cap) return error.PromptTooLong;
+            if (b.n + next.len > b.cap) try o.flushDeferred(d);
+            const room = b.cap - b.n;
+            const queued = @min(next.len, room);
+            const inline_n = next.len - queued;
+            if (inline_n > 0) {
+                try o.forwardHeadImpl(d, next[0..inline_n], rows, false);
+                if (queued == 0) return;
+            }
+            if (b.owner == null) {
+                b.from = d.len;
+                b.owner = d.kc.ptr;
+                d.mtp_deferred = b;
+            }
+            const start = b.n;
+            const st = d.stream orelse return error.MissingStream;
+            const row_bytes = @import("cuda_mtp_stage.zig").row_bytes;
+            try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(
+                b.storage.?.ptr + start * row_bytes,
+                rows + inline_n * wide * 2,
+                queued * row_bytes,
+                st.handle,
+            ), "cuMemcpyDtoDAsync");
+            @memcpy(b.ids[start..][0..queued], next[inline_n..]);
+            b.n += queued;
+            d.len += queued;
+        }
+
+        /// Replay this draft's queued prompt rows in order before any consumer or buffer reuse.
+        pub fn flushDeferred(o: Self, d: *Draft) !void {
+            const b = &o.e.mtp_deferred;
+            if (b.owner == null or b.n == 0 or b.owner.? != d.kc.ptr) return;
+            const end = d.len;
+            const n = b.n;
+            b.owner = null;
+            b.n = 0;
+            d.len = b.from;
+            try o.forwardHeadImpl(d, b.ids[0..n], b.storage.?.ptr, false);
+            if (d.len != end) return error.PositionMismatch;
+        }
+
+        /// Original head computation, also used to replay buffered prompt inputs.
+        fn forwardHeadImpl(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool) !void {
             const e = o.e;
             const tri = o.tri;
             const h = o.h;
@@ -187,6 +240,7 @@ pub fn Ops(comptime Tri: type) type {
         /// Python decode.draft: absorb the kept rows, then chain up to `count` drafts under mtp.Stop, the first kept.
         pub fn draft(o: Self, d: *Draft, next: []const u32, rows: u64, position: u64, count: usize, sm: ?Sampling, confidence: f64, out: *Chain) !void {
             out.n = 0;
+            try o.flushDeferred(d);
             try o.absorb(d, next, rows, count > 0);
             if (o.ahead) |a| a.flush();
             var stop: mtp.Stop = .{ .c = confidence };
@@ -283,6 +337,7 @@ pub fn Ops(comptime Tri: type) type {
         pub fn draftMany(o: Self, ds: []const *Draft, nexts: []const []const u32, rows: []const u64, counts: []const usize, positions: []const u64, sms: []const ?Sampling, confidences: []const f64, outs: []const *Chain) !void {
             const h = o.h;
             const n_l = ds.len;
+            for (ds) |d| try o.flushDeferred(d);
             for (ds, outs) |d, out| {
                 out.n = 0;
                 if (d.drafted > 0) {
