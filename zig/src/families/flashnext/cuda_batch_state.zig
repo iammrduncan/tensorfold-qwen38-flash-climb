@@ -148,6 +148,10 @@ pub const Hooks = struct {
     moe_add: ?MoeAdd = null,
     /// The rows are prompt tokens (a fill), not a decode or verify window.
     prompt: bool = false,
+    /// Deferred MTP prompt path: stage these layer-47 inputs at this row offset and leave query/MLP for the flush.
+    layer47_deferred: bool = false,
+    layer47_buffer: u64 = 0,
+    layer47_base: usize = 0,
     /// The last row's scores also in seq.logits (a sync, a vocab-row copy); drafted windows' draws read device rows.
     host_logits: bool = true,
 };
