@@ -117,9 +117,10 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
         if (s < per) load(s, g0 + s);
         commit();
     }
+    int fuse_boundary = slice_groups;
     for (int it = 0; it < per; ++it) {
         if constexpr (FUSE) {
-            if (it > 0 && it % slice_groups == 0) {
+            if (it == fuse_boundary) {
 #pragma unroll
                 for (int i = 0; i < T::MT; ++i)
 #pragma unroll
@@ -129,6 +130,7 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
                             tot[i][j][e] = it == slice_groups ? acc[i][j][e] : tot[i][j][e] + acc[i][j][e];
                             acc[i][j][e] = 0.0f;
                         }
+                fuse_boundary += slice_groups;
             }
         }
         wait<STAGES - 2>();
