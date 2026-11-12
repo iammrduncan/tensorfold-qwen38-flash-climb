@@ -526,9 +526,18 @@ pub const Ngram = struct {
 
     /// `embedding` for each token after `history` (moved past the chunk) into out and xs, read by up to 128 threads.
     pub fn rows(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: []f32) !void {
+        return g.rowsImpl(history, tokens, out, xs);
+    }
+
+    /// Gathers embeddings without computing the 32-feature sums used only by quantized projections.
+    pub fn rowsWithoutSums(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16) !void {
+        return g.rowsImpl(history, tokens, out, null);
+    }
+
+    fn rowsImpl(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: ?[]f32) !void {
         const heads = g.hash.heads;
         const w = g.width();
-        if (history.len != g.hash.n - 1 or out.len != tokens.len * w or xs.len != out.len / 32) return error.UnexpectedTensor;
+        if (history.len != g.hash.n - 1 or out.len != tokens.len * w or (if (xs) |s| s.len != out.len / 32 else false)) return error.UnexpectedTensor;
         const items = tokens.len * heads;
         const ids = try g.gpa.alloc(i64, items);
         defer g.gpa.free(ids);
@@ -556,7 +565,7 @@ pub const Ngram = struct {
                     v.* = toBf16(f * g.scale);
                 }
             }
-            sumGroups(row, xs[t * (w / 32) ..][0 .. w / 32]);
+            if (xs) |sums| sumGroups(row, sums[t * (w / 32) ..][0 .. w / 32]);
         }
         @memcpy(history, hist[0..history.len]);
     }

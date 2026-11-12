@@ -93,6 +93,10 @@ pub const Reader = struct {
             .shift = @intCast(@as(u32, 64) - std.math.log2_int(usize, slot_count)),
             .want_workers = @min(n_workers, max_workers),
         };
+        const pages: [*]volatile u8 = @ptrCast(mem.ptr);
+        var page: usize = 0;
+        while (page < mem.len) : (page += std.heap.page_size_min) pages[page] = 0;
+        _ = r.startWorkers();
         return r;
     }
 

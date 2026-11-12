@@ -293,7 +293,7 @@ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, c
     const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
 
     for (int i = tid; i < BM * SS; i += DN_THREADS)
-        rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
+        rinv_s[(i / SS) * DN_SS + i % SS] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
 
     const uint2* wp[3];
     bool valid[3];
@@ -640,7 +640,7 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
               H + static_cast<size_t>(row) * (SS * D) + s * D + d0 + q * 8, m0 + r < M);
     }
     commit();
-    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
+    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
     wait<0>();
     __syncthreads();
 

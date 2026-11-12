@@ -241,9 +241,14 @@ pub fn Pass(comptime Tri: type) type {
             const n = self.rows;
             // the rows' n-gram embeddings (host gathers from the mapped table) are already uploaded by `stage`
             _ = ids;
-            _ = try self.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, n, 1);
-            const vsk = try self.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, n, 4);
-            try self.sumSlices(s.ple_part, s.ple_vals, true, n * dims, vsk);
+            if (lw.key.native != null and lw.val.native != null) {
+                _ = try self.lane(s.ple_emb, 0, lw.key, s.ple_keys, s.dummy, n, 1);
+                _ = try self.lane(s.ple_emb, 0, lw.val, s.ple_vals, s.dummy, n, 1);
+            } else {
+                _ = try self.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, n, 1);
+                const vsk = try self.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, n, 4);
+                try self.sumSlices(s.ple_part, s.ple_vals, true, n * dims, vsk);
+            }
             try self.tri.pleGate(s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, eps, n, dims, streams);
             if (self.lanes.len == 0) {
                 try self.tri.pleConv(s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, dims, streams, 4, 3);
@@ -627,7 +632,8 @@ pub fn Pass(comptime Tri: type) type {
             if (!self.prepared and !self.staged) try s.ready();
             const emb = s.hostEmb(n);
             const xs = s.hostXs(n);
-            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes };
+            const ple_native = self.m.layers[ple_layer].key.native != null and self.m.layers[ple_layer].val.native != null;
+            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes, .group_sums = !ple_native };
             var thread: ?std.Thread = if (self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
             defer if (thread) |th| th.join();
             if (!self.staged) try self.stage(ids);
@@ -646,7 +652,7 @@ pub fn Pass(comptime Tri: type) type {
                     if (profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
                     if (!self.staged) {
                         try self.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
-                        try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
+                        if (!ple_native) try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
                         if (!self.prepared) try s.uploaded();
                     }
                     if (self.pending != null) try self.writeback(0, n);

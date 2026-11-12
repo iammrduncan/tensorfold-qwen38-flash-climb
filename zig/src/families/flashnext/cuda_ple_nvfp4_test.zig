@@ -122,11 +122,13 @@ test "PLE gather: NVFP4 pool and caller preserve every output byte at partition 
     for (&tokens, 0..) |*v, i| v.* = @intCast((i * 11 + 3) % 100);
     var expected: [513 * 32]u16 = undefined;
     var actual: [513 * 32]u16 = undefined;
+    var no_sums: [513 * 32]u16 = undefined;
     var want_xs: [513]f32 = undefined;
     var got_xs: [513]f32 = undefined;
     for ([_]usize{ 0, 1, 3, 4, 5, 16, 17, 63, 64, 129, 513 }) |n| {
         var want_history = [_]i64{99};
         var got_history = want_history;
+        var no_sums_history = want_history;
         {
             const parked = g.pool;
             g.pool = null;
@@ -135,9 +137,12 @@ test "PLE gather: NVFP4 pool and caller preserve every output byte at partition 
         }
         @memset(&actual, 0xdead);
         try g.rows(&got_history, tokens[0..n], actual[0 .. n * 32], got_xs[0..n]);
+        try g.rowsWithoutSums(&no_sums_history, tokens[0..n], no_sums[0 .. n * 32]);
         try std.testing.expectEqualSlices(u16, expected[0 .. n * 32], actual[0 .. n * 32]);
+        try std.testing.expectEqualSlices(u16, expected[0 .. n * 32], no_sums[0 .. n * 32]);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_xs[0..n]), std.mem.sliceAsBytes(got_xs[0..n]));
         try std.testing.expectEqualSlices(i64, &want_history, &got_history);
+        try std.testing.expectEqualSlices(i64, &want_history, &no_sums_history);
         for (actual[n * 32 ..]) |v| try std.testing.expectEqual(@as(u16, 0xdead), v);
     }
 }

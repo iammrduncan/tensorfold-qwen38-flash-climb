@@ -138,8 +138,10 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
     const nc = dims / 256;
     const di = pickDown(n);
     const bm_d = 16 * tk.hcn_down_mt[di];
+    const rinv = s.rinv + r0 * streams * 4;
+    try tri.hcRinv(pss, rinv, eps, n, dims, nc, streams);
     var a: cuda.Args = .{};
-    for ([_]u64{ h, pss, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
+    for ([_]u64{ h, rinv, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
     const down_n: usize = @intCast(down.n);
     const down_k: usize = @intCast(down.k);
     for ([_]usize{ n, down_n, down_k, cuda.qmmf.splitK(down_n, down_k), dims, nc, streams }) |v| a.add(cint(v));
@@ -149,7 +151,7 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
     const ui = pickTile(&tk.hcn_up_mt, "TF_FLASHNEXT_HC2_UP", 3);
     const bm_u = 16 * tk.hcn_up_mt[ui];
     var b: cuda.Args = .{};
-    for ([_]u64{ act, up.codes, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4 }) |v| b.add(v);
+    for ([_]u64{ act, up.codes, h, rinv, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4 }) |v| b.add(v);
     for ([_]usize{ n, dims, nc }) |v| b.add(cint(v));
     b.add(eps);
     try cuda.launch.launch(k.tiles.hcn_up[ui], .{ .grid = .{ .x = @intCast(cdiv(n, bm_u) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(tk.hcn_up_mt[ui]) }, stream, &b);
