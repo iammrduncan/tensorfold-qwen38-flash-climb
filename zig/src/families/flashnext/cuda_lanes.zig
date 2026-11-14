@@ -369,9 +369,14 @@ pub fn Namespace(comptime Tri: type) type {
                 }
                 const pass_rows = @import("cuda_chunk.zig").passRows(&self.lanes, l, self.engine.chunk, self.engine.busy_chunk);
                 const rows = if (s.prompt_logprobs != null) @min(pass_rows, prompt_logprobs.max_rows) else pass_rows;
-                const stop = planStop(rows, ids.len, at, s.reuse.marks, tail());
+                const first_rows = if (s.prompt_logprobs == null)
+                    @import("cuda_prompt_chunks.zig").firstPassRows(rows, ids.len, at, self.engine.busy_chunk)
+                else
+                    rows;
+                const stop = planStop(first_rows, ids.len, at, s.reuse.marks, tail());
                 const last = stop == ids.len;
-                prefetch.warmNext(&self.engine.ngram, &l.ahead_to, ids, l.seq.history[0..], at, stop, rows);
+                const warm_rows = if (first_rows < rows) rows else first_rows;
+                prefetch.warmNext(&self.engine.ngram, &l.ahead_to, ids, l.seq.history[0..], at, stop, warm_rows);
                 if (s.prompt_logprobs) |k| {
                     if (self.ranks != null or l.draft != null) return error.PromptLogprobsUnsupported;
                     const r = try self.promptScores();

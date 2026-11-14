@@ -16,6 +16,12 @@ pub fn planStop(chunk: usize, total: usize, at: usize, marks: []const u32, tail:
     return stop;
 }
 
+/// Start a long solo prompt with a short pass, then use the full pass size.
+pub fn firstPassRows(rows: usize, total: usize, at: usize, busy: usize) usize {
+    if (at == 0 and rows > busy and total > rows) return @min(rows, 2048);
+    return rows;
+}
+
 fn plan(chunk: usize, total: usize, marks: []const u32, tail: usize, out: []usize) []usize {
     var at: usize = 0;
     var n: usize = 0;
@@ -63,4 +69,11 @@ test "tail chunks fit v1.2.3 scratch and preserve every row and cache mark" {
         at = stop;
     }
     try std.testing.expectEqual(marks.len, marked);
+}
+
+test "only long solo prompts use a short initial pass" {
+    try std.testing.expectEqual(@as(usize, 2048), firstPassRows(8192, 32768, 0, 1536));
+    try std.testing.expectEqual(@as(usize, 8192), firstPassRows(8192, 8192, 0, 1536));
+    try std.testing.expectEqual(@as(usize, 8192), firstPassRows(8192, 32768, 2048, 1536));
+    try std.testing.expectEqual(@as(usize, 1536), firstPassRows(1536, 32768, 0, 1536));
 }
