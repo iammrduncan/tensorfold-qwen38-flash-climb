@@ -113,6 +113,12 @@ fn pickDown(n: usize) usize {
     const sms = 48;
     const want = knobs.hc2Tile("TF_FLASHNEXT_HC2_DN");
     for (tk.hcn_down_mt, 0..) |mt, i| if (mt == want) return i;
+    // At the recipe's 8192-row prompt batch, keep the same down tile used by
+    // the measured 4096-row batch. The automatic wave-cost tie-breaker would
+    // otherwise select mt=2 here; the taller tile is faster on this shape.
+    if (n == 8192) {
+        for (tk.hcn_down_mt, 0..) |mt, i| if (mt == 4) return i;
+    }
     var best: usize = 0;
     var best_cost: usize = std.math.maxInt(usize);
     for (tk.hcn_down_mt, 0..) |mt, i| {
