@@ -7,12 +7,13 @@ const Stream = @import("stream.zig").Stream;
 const launch = @import("launch.zig");
 const experts = @import("experts.zig");
 const grouped = @import("grouped.zig");
-pub const Mode = enum { off, up, both };
+pub const Mode = enum { off, up, both, down };
 pub fn mode(value: ?[]const u8) !Mode {
-    const v = value orelse return .off;
+    const v = value orelse return .down;
     if (std.mem.eql(u8, v, "0")) return .off;
     if (std.mem.eql(u8, v, "1")) return .up;
     if (std.mem.eql(u8, v, "2")) return .both;
+    if (std.mem.eql(u8, v, "3")) return .down;
     return error.BadPromptExpertTile;
 }
 pub const Tile = struct {
@@ -39,7 +40,8 @@ pub const Tile = struct {
         t.mod.unload();
     }
     pub fn takes(t: *const Tile, epi: experts.Epi) bool {
-        return t.selection != .off and (epi == .up or (epi == .down_f32 and t.selection == .both));
+        return (epi == .up and (t.selection == .up or t.selection == .both)) or
+            (epi == .down_f32 and (t.selection == .down or t.selection == .both));
     }
     pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
         if (!t.takes(epi) or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;

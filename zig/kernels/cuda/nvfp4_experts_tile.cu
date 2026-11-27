@@ -203,4 +203,4 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
                                                     out, N, limit, skip);                                        \
   }
 TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 4, 4)
-TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3)
+TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 4, 3)
