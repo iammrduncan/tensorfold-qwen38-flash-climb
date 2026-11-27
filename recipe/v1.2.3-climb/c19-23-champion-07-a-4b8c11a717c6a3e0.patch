@@ -1,0 +1,441 @@
+From ab4415c138020723d3faebfeaf647f6abe2c3b49 Mon Sep 17 00:00:00 2001
+From: shadowcodex <1348053+shadowcodex@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:55:04 +0000
+Subject: [PATCH] thermite champion 7 of flash-next-v123-prefill-c19-1: attempt
+ a-4b8c11a717c6a3e0
+
+The judge measured prefill +1.65% against champion 6.
+The attempt's hypothesis, as its worker wrote it: Rebuild the 8-way histogram walk, conditional HCF normalization, prenorm up instances, reversed QSA tile mapping, paired E4M3 conversion, and band-of-four expert scheduling from a-672c900f; fix its mt=4-only loader selection, skip KV/index/pooled zero fills, and use WORLD=0 plus explicit +0.0f in the intact zero-slice writeback. These independent same-bits changes should stack past the 1% prefill gate.
+
+The run recorded it as commit 63c5d6d9d1c45627b6763cf097d43ebe018e5846 (tree cb0af23c90b9b46e30919e1f61b8fd67a9a4ad2a).
+---
+ zig/kernels/cuda/common/fp_pairs.cuh          |  8 ++++++
+ zig/kernels/cuda/experts.cu                   | 25 +++++++++++++++--
+ zig/kernels/cuda/flashnext_hc.cu              |  6 +++--
+ zig/kernels/cuda/flashnext_hcf.cu             | 25 ++++++++++++-----
+ zig/kernels/cuda/flashnext_qsa_tile.cuh       |  2 +-
+ zig/kernels/cuda/nvfp4_experts32.cu           |  9 ++++---
+ zig/kernels/cuda/nvfp4_experts_tile.cu        | 13 ++++++---
+ zig/src/families/flashnext/cuda_mtp_draft.zig |  3 ---
+ zig/src/families/flashnext/cuda_prompt.zig    | 27 ++++++++++++++++---
+ zig/src/families/flashnext/cuda_seq_parts.zig |  8 +++---
+ .../families/flashnext/cuda_tile_kernels.zig  |  6 +++++
+ zig/src/families/flashnext/cuda_tiles.zig     | 12 +++++----
+ .../families/flashnext/cuda_zero_slice.zig    |  2 +-
+ .../flashnext/cuda_zero_slice_test.zig        |  4 +--
+ 14 files changed, 113 insertions(+), 37 deletions(-)
+
+diff --git a/zig/kernels/cuda/common/fp_pairs.cuh b/zig/kernels/cuda/common/fp_pairs.cuh
+index a231fa751..b091c9e51 100644
+--- a/zig/kernels/cuda/common/fp_pairs.cuh
++++ b/zig/kernels/cuda/common/fp_pairs.cuh
+@@ -27,6 +27,14 @@ __device__ __forceinline__ float e4m3f(uint32_t b) {
+     return __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3)));
+ }
+ 
++// Two E4M3 codes in bytes 0 and 2 of x, widened exactly to a bf16x2 pair.
++__device__ __forceinline__ uint32_t e4m3pair(uint32_t x) {
++    const uint32_t t = ((x & 0x007F007Fu) << 4) | ((x & 0x00800080u) << 8);
++    uint32_t r;
++    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7B807B80u), "r"(0x80008000u));
++    return r;
++}
++
+ __device__ __forceinline__ uint32_t mul2(uint32_t a, uint32_t b) {
+     uint32_t r;
+     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(a), "r"(b), "r"(0x80008000u));
+diff --git a/zig/kernels/cuda/experts.cu b/zig/kernels/cuda/experts.cu
+index 710130b70..48903c340 100644
+--- a/zig/kernels/cuda/experts.cu
++++ b/zig/kernels/cuda/experts.cu
+@@ -289,13 +289,34 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+     plan_offsets(int nblk, int E, int T, int* __restrict__ hist, int* __restrict__ items, int* __restrict__ counts) {
+   const int tid = threadIdx.x;
+   int c = 0;
+-  if (tid < E)
+-    for (int b = 0; b < nblk; ++b) {
++  if (tid < E) {
++    int b = 0;
++#pragma unroll
++    for (; b + 7 < nblk; b += 8) {
++      int* h0 = hist + (size_t)(b + 0) * E + tid;
++      int v0 = *h0; *h0 = c; c += v0;
++      int* h1 = hist + (size_t)(b + 1) * E + tid;
++      int v1 = *h1; *h1 = c; c += v1;
++      int* h2 = hist + (size_t)(b + 2) * E + tid;
++      int v2 = *h2; *h2 = c; c += v2;
++      int* h3 = hist + (size_t)(b + 3) * E + tid;
++      int v3 = *h3; *h3 = c; c += v3;
++      int* h4 = hist + (size_t)(b + 4) * E + tid;
++      int v4 = *h4; *h4 = c; c += v4;
++      int* h5 = hist + (size_t)(b + 5) * E + tid;
++      int v5 = *h5; *h5 = c; c += v5;
++      int* h6 = hist + (size_t)(b + 6) * E + tid;
++      int v6 = *h6; *h6 = c; c += v6;
++      int* h7 = hist + (size_t)(b + 7) * E + tid;
++      int v7 = *h7; *h7 = c; c += v7;
++    }
++    for (; b < nblk; ++b) {
+       int* h = hist + (size_t)b * E + tid;
+       const int v = *h;
+       *h = c;
+       c += v;
+     }
++  }
+   const int off = place_items(c, E, T, items, counts);
+   if (tid < E)
+     for (int b = 0; b < nblk; ++b) hist[(size_t)b * E + tid] += off;
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 0ce4a3dd2..8be682338 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -68,7 +68,8 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
+     float branch = 0.0f;
+     if constexpr (MODE == 4) {
+         float acc = BR[static_cast<long long>(r) * D + d];
+-        for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
++        if (WORLD == 0) acc = __fadd_rn(acc, 0.0f);
++        else for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
+         branch = rbf(acc);
+     } else if constexpr (MODE == 2) {
+         float acc = 0.0f;
+@@ -147,7 +148,8 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+         float branch = 0.0f;
+         if constexpr (MODE == 4) {
+             float acc = BR[static_cast<long long>(r) * D + d];
+-            for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
++            if (WORLD == 0) acc = __fadd_rn(acc, 0.0f);
++            else for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
+             branch = rbf(acc);
+         } else if constexpr (MODE == 2) {
+             float acc = 0.0f;
+diff --git a/zig/kernels/cuda/flashnext_hcf.cu b/zig/kernels/cuda/flashnext_hcf.cu
+index 77a6e62e9..6cd87ca28 100644
+--- a/zig/kernels/cuda/flashnext_hcf.cu
++++ b/zig/kernels/cuda/flashnext_hcf.cu
+@@ -434,8 +434,9 @@ __device__ __forceinline__ void down_body2(const __nv_bfloat16* __restrict__ H,
+     const int KG = K / 64, per = KG / SK;
+     const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
+ 
+-    for (int i = tid; i < BM * SS; i += DN_THREADS)
+-        rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
++    if constexpr (XFORM)
++        for (int i = tid; i < BM * SS; i += DN_THREADS)
++            rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
+ 
+     const uint2* wp[3];
+     bool valid[3];
+@@ -598,7 +599,7 @@ struct UpShape {
+     static constexpr int SMEM = (A > PARTS ? A : PARTS) + HS + RV;
+ };
+ 
+-template <int MT, int KG, int DBG = 0>
++template <int MT, int KG, int DBG = 0, bool PRENORM = false>
+ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+                                            const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                            const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+@@ -640,7 +641,8 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
+               H + static_cast<size_t>(row) * (SS * D) + s * D + d0 + q * 8, m0 + r < M);
+     }
+     commit();
+-    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
++    if constexpr (!PRENORM)
++        for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
+     wait<0>();
+     __syncthreads();
+ 
+@@ -691,7 +693,8 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
+ #pragma unroll
+             for (int e = 0; e < 4; ++e) {
+                 const int rr = i * 16 + g8 + 8 * (e >> 1), dd = (q0 + j) * 8 + 2 * t4 + (e & 1);
+-                const float nv = rbf(__fmul_rn(__fmul_rn(bf(Hs[(rr * SS + sw) * 32 + dd]), rinv_s[rr * SS + sw]), SCALE[sw * D + d0 + dd]));
++                const float nv = PRENORM ? bf(Hs[(rr * SS + sw) * 32 + dd]) :
++                    rbf(__fmul_rn(__fmul_rn(bf(Hs[(rr * SS + sw) * 32 + dd]), rinv_s[rr * SS + sw]), SCALE[sw * D + d0 + dd]));
+                 part[(sw * BM + rr) * 32 + dd] = rbf(__fmul_rn(bsig(rbf(acc[i][j][e])), nv));
+             }
+     __syncthreads();
+@@ -726,7 +729,14 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
+         const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W, const __nv_bfloat16* __restrict__ H,         \
+         const float* __restrict__ PSS, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,               \
+         float* __restrict__ XSM, int M, int D, int NC, float eps) {                                                       \
+-        hcn::upmix_body<MT, KG, 0>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);                                     \
++        hcn::upmix_body<MT, KG, 0, false>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);                              \
++    }
++#define HCN_UP_NORM(NAME, MT, KG)                                                                                          \
++    extern "C" __global__ void __launch_bounds__(256) NAME(                                                               \
++        const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W, const __nv_bfloat16* __restrict__ H,         \
++        const float* __restrict__ PSS, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,               \
++        float* __restrict__ XSM, int M, int D, int NC, float eps) {                                                       \
++        hcn::upmix_body<MT, KG, 0, true>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);                               \
+     }
+ 
+ HCN_DOWN(fn_hcn_down2, 2, 3)
+@@ -736,6 +746,9 @@ HCN_DOWN(fn_hcn_down8, 8, 3)
+ HCN_UP(fn_hcn_up2_k5, 2, 5)
+ HCN_UP(fn_hcn_up3_k5, 3, 5)
+ HCN_UP(fn_hcn_up4_k5, 4, 5)
++HCN_UP_NORM(fn_hcn_up2_k5_norm, 2, 5)
++HCN_UP_NORM(fn_hcn_up3_k5_norm, 3, 5)
++HCN_UP_NORM(fn_hcn_up4_k5_norm, 4, 5)
+ 
+ #define HCN_DOWN2(NAME, MT, XF)                                                                                            \
+     extern "C" __global__ void __launch_bounds__(hcn::DN_THREADS) NAME(                                                   \
+diff --git a/zig/kernels/cuda/flashnext_qsa_tile.cuh b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+index 5ead98359..8a9241ffb 100644
+--- a/zig/kernels/cuda/flashnext_qsa_tile.cuh
++++ b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+@@ -22,7 +22,7 @@ __device__ __forceinline__ void scores_body(const __nv_bfloat16* __restrict__ IQ
+                                             float* __restrict__ SC, int NB, int RATIO, int TOP, int rows,
+                                             const Pg& pg) {
+     __shared__ float4 qs[R][HI][DI / 4];
+-    const int r0 = blockIdx.x * R, b = blockIdx.y * 256 + threadIdx.x;
++    const int r0 = (gridDim.x - 1 - blockIdx.x) * R, b = blockIdx.y * 256 + threadIdx.x;
+     const int pos0 = POS0[0];
+     const int last = min(r0 + R, rows) - 1;
+     const int cmax = (pos0 + last + 1) / RATIO;
+diff --git a/zig/kernels/cuda/nvfp4_experts32.cu b/zig/kernels/cuda/nvfp4_experts32.cu
+index e42f0276c..7267c96a8 100644
+--- a/zig/kernels/cuda/nvfp4_experts32.cu
++++ b/zig/kernels/cuda/nvfp4_experts32.cu
+@@ -18,7 +18,7 @@ using tf_common::ld_nc2;
+ using tf_common::ld_nc32;
+ using tf_common::fp4pair;
+ 
+-using tf_common::e4m3f;
++using tf_common::e4m3pair;
+ 
+ template <int M>
+ struct Stage {
+@@ -54,8 +54,11 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const
+     for (int j = 0; j < NTW; ++j) {
+       const uint32_t sw = j < 2 ? bq[m].x : bq[m].y, o = st.s[m] >> (j * 8);
+       const int sh = (j & 1) * 16;
+-      sf[j][0] = e4m3f(((sw >> sh) & 0xFFu) + (o & 15u));
+-      sf[j][1] = e4m3f(((sw >> (sh + 8)) & 0xFFu) + ((o >> 4) & 15u));
++      const uint32_t scale_pair = e4m3pair((((sw >> sh) & 0xFFu) + (o & 15u)) |
++                                           (((((sw >> (sh + 8)) & 0xFFu) + ((o >> 4) & 15u))) << 16));
++      const __nv_bfloat162 scale_bf = *reinterpret_cast<const __nv_bfloat162*>(&scale_pair);
++      sf[j][0] = __bfloat162float(__low2bfloat16(scale_bf));
++      sf[j][1] = __bfloat162float(__high2bfloat16(scale_bf));
+     }
+ #pragma unroll
+     for (int h = 0; h < 2; ++h) {
+diff --git a/zig/kernels/cuda/nvfp4_experts_tile.cu b/zig/kernels/cuda/nvfp4_experts_tile.cu
+index 1c1d33b9e..6788762ba 100644
+--- a/zig/kernels/cuda/nvfp4_experts_tile.cu
++++ b/zig/kernels/cuda/nvfp4_experts_tile.cu
+@@ -15,7 +15,7 @@ using tf_common::cp4;
+ 
+ using tf_common::fp4pair;
+ 
+-using tf_common::e4m3f;
++using tf_common::e4m3pair;
+ 
+ __device__ __forceinline__ void mma0(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
+ 
+@@ -56,8 +56,10 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
+       const uint32_t b0 = fp4pair(word, 8 * h), b1 = fp4pair(word, 8 * h + 4);
+       const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
+       const int sh = (j & 1) * 16;
+-      sc[f & 1][0] = e4m3f((sw >> sh) & 0xFFu);
+-      sc[f & 1][1] = e4m3f((sw >> (sh + 8)) & 0xFFu);
++      const uint32_t scale_pair = e4m3pair(((sw >> sh) & 0xFFu) | (((sw >> (sh + 8)) & 0xFFu) << 16));
++      const __nv_bfloat162 scale_bf = *reinterpret_cast<const __nv_bfloat162*>(&scale_pair);
++      sc[f & 1][0] = __bfloat162float(__low2bfloat16(scale_bf));
++      sc[f & 1][1] = __bfloat162float(__high2bfloat16(scale_bf));
+ #pragma unroll
+       for (int r = 0; r < RT; ++r) mma0(pp[f & 1][r], xf[r][h][0], xf[r][h][1], xf[r][h][2], xf[r][h][3], b0, b1);
+     }
+@@ -175,7 +177,10 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
+   const int groups = (NB + WARPS - 1) / WARPS;
+   const int units = __ldg(counts) * groups;
+   for (int unit = blockIdx.x; unit < units; unit += gridDim.x) {
+-    const int it = unit / groups, cg = unit - it * groups;
++    const int band = unit / (4 * groups), first_item = band * 4;
++    const int band_items = min(4, __ldg(counts) - first_item);
++    const int within = unit - first_item * groups, cg = within / band_items;
++    const int it = first_item + within - cg * band_items;
+     const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+     if (e == skip) continue;
+     const int cb = cg * WARPS + wp;
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 161b1bb44..b7bf2c631 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -214,8 +214,6 @@ pub const Draft = struct {
+         d.host = try gpa.alloc(u16, @max(max_rows * vocab, draft_n));
+         errdefer gpa.free(d.host);
+         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
+-        // zeroed on the compute stream, ahead of the passes that read them
+-        for ([_]cuda.DeviceBuffer{ d.kc, d.vc, d.ikc, d.pooled }) |b| try b.fill8(0, stream.handle);
+         d.point();
+         return d;
+     }
+@@ -268,7 +266,6 @@ pub const Draft = struct {
+         d.host = try gpa.alloc(u16, @max(max_rows * vocab, draft_n));
+         errdefer gpa.free(d.host);
+         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
+-        for ([_]cuda.DeviceBuffer{ d.kc, d.vc, d.ikc, d.pooled }) |b| try b.fill8(0, stream.handle);
+         try stream.d.check(stream.d.api.cuMemsetD8Async(block.ptr, 0, bytes_in, stream.handle), "cuMemsetD8Async");
+         d.point();
+         return d;
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 6dfe6960e..38d2d601a 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -73,6 +73,25 @@ pub fn zeros(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream,
+     };
+     return made(cuda.DeviceBuffer, gpa, n, Zeroed{ .driver = driver, .stream = stream, .len = len });
+ }
++/// `n` cache buffers allocated without clearing: each consumed row is written before attention can read it.
++pub fn cacheBuffers(gpa: std.mem.Allocator, driver: *cuda.Driver, n: usize, len: usize) ![]cuda.DeviceBuffer {
++    const Allocated = struct {
++        driver: *cuda.Driver,
++        len: usize,
++        fn make(a: @This()) !cuda.DeviceBuffer {
++            return cuda.DeviceBuffer.alloc(a.driver, a.len);
++        }
++    };
++    const out = try gpa.alloc(cuda.DeviceBuffer, n);
++    var held: usize = 0;
++    errdefer {
++        for (out[0..held]) |*b| b.free();
++        gpa.free(out);
++    }
++    const a = Allocated{ .driver = driver, .len = len };
++    while (held < n) : (held += 1) out[held] = try a.make();
++    return out;
++}
+ /// `n` buffers from `src.make`, each through `src.fill`; on a failure every buffer made so far is freed, the last too.
+ fn made(comptime B: type, gpa: std.mem.Allocator, n: usize, src: anytype) ![]B {
+     const out = try gpa.alloc(B, n);
+@@ -327,10 +346,10 @@ pub const Engine = struct {
+         seq.logits = try e.gpa.alloc(u8, vocab * 2);
+         seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.convBytes(e.heads));
+         seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.stateBytes(e.heads));
+-        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
+-        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
+-        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
+-        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, pooledBytes(cap));
++        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try cacheBuffers(e.gpa, e.driver, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
++        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try cacheBuffers(e.gpa, e.driver, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
++        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try cacheBuffers(e.gpa, e.driver, attn_n, sizes.indexBytes(cap));
++        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try cacheBuffers(e.gpa, e.driver, attn_n, pooledBytes(cap));
+         seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
+         try seq.tail.fill8(0, e.stream.handle);
+         return seq;
+diff --git a/zig/src/families/flashnext/cuda_seq_parts.zig b/zig/src/families/flashnext/cuda_seq_parts.zig
+index 9ac65a20f..b504f929f 100644
+--- a/zig/src/families/flashnext/cuda_seq_parts.zig
++++ b/zig/src/families/flashnext/cuda_seq_parts.zig
+@@ -62,9 +62,9 @@ pub fn newSeqIn(e: *Engine, cap: usize, block: cuda.DeviceBuffer) !Seq {
+     seq.conv = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.convBytes(e.heads));
+     seq.state = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.stateBytes(e.heads));
+     seq.tail = viewAt(e.driver, &at, ple_tail_n * wide * 2);
+-    seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
+-    seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
+-    seq.ikc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
+-    seq.pooled = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.pooledBytes(cap));
++    seq.kc = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
++    seq.vc = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
++    seq.ikc = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.indexBytes(cap));
++    seq.pooled = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.pooledBytes(cap));
+     return seq;
+ }
+diff --git a/zig/src/families/flashnext/cuda_tile_kernels.zig b/zig/src/families/flashnext/cuda_tile_kernels.zig
+index b663d4016..bbf518d8a 100644
+--- a/zig/src/families/flashnext/cuda_tile_kernels.zig
++++ b/zig/src/families/flashnext/cuda_tile_kernels.zig
+@@ -23,6 +23,7 @@ pub const hcn_updbg_names = [_][:0]const u8{ "fn_hcn_up3_k5_gemm", "fn_hcn_up3_k
+ pub const hcn_dv2_names = [_][:0]const u8{ "fn_hcn_dv2_2", "fn_hcn_dv2_3", "fn_hcn_dv2_4", "fn_hcn_dv2_4_nx" };
+ pub const hcn_dv2_mt = [_]usize{ 2, 3, 4, 4 };
+ pub const hcn_up_names = [_][:0]const u8{ "fn_hcn_up2_k5", "fn_hcn_up3_k5", "fn_hcn_up4_k5" };
++pub const hcn_up_norm_names = [_][:0]const u8{ "fn_hcn_up2_k5_norm", "fn_hcn_up3_k5_norm", "fn_hcn_up4_k5_norm" };
+ pub const hcn_up_mt = [_]usize{ 2, 3, 4 };
+ /// hcn::DnShape's and hcn::UpShape's SMEM (K = 320).
+ pub fn hcnDownSmem(mt: usize) u32 {
+@@ -41,6 +42,7 @@ pub const TileKernels = struct {
+     hcf_up: cuda.Function,
+     hcn_down: [hcn_down_names.len]cuda.Function,
+     hcn_up: [hcn_up_names.len]cuda.Function,
++    hcn_up_norm: [hcn_up_norm_names.len]cuda.Function,
+     hcn_dv2: [hcn_dv2_names.len]cuda.Function,
+     hcn_peak: cuda.Function,
+     hcn_updbg: [hcn_updbg_names.len]cuda.Function,
+@@ -76,6 +78,10 @@ pub const TileKernels = struct {
+             f.* = try k.hcf_mod.function(name);
+             try f.allowDynamicShared(hcnUpSmem(mt));
+         }
++        for (&k.hcn_up_norm, hcn_up_norm_names, hcn_up_mt) |*f, name, mt| {
++            f.* = try k.hcf_mod.function(name);
++            try f.allowDynamicShared(hcnUpSmem(mt));
++        }
+         for (&k.hcn_dv2, hcn_dv2_names, hcn_dv2_mt) |*f, name, mt| {
+             f.* = try k.hcf_mod.function(name);
+             try f.allowDynamicShared(hcnDownSmem(mt));
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 6c969aefc..879d02795 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -144,11 +144,11 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
+     const nc = dims / 256;
+     const di = pickDown(n);
+     const bm_d = 16 * tk.hcn_down_mt[di];
+-    const rinv = s.rinv + r0 * streams * 4;
+-    try tri.hcRinv(pss, rinv, eps, n, dims, nc, streams);
++    const use_prenorm = tk.hcn_down_mt[di] == 4;
++    const rinv: u64 = if (use_prenorm) 0 else s.rinv + r0 * streams * 4;
++    if (!use_prenorm) try tri.hcRinv(pss, rinv, eps, n, dims, nc, streams);
+     var a: cuda.Args = .{};
+     const mt = tk.hcn_down_mt[di];
+-    const use_prenorm = mt == 4;
+     const h_down = if (use_prenorm) s.norm + r0 * wide * 2 else h;
+     for ([_]u64{ h_down, rinv, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
+     const down_n: usize = @intCast(down.n);
+@@ -161,10 +161,12 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
+     const ui = pickTile(&tk.hcn_up_mt, "TF_FLASHNEXT_HC2_UP", 3);
+     const bm_u = 16 * tk.hcn_up_mt[ui];
+     var b: cuda.Args = .{};
+-    for ([_]u64{ act, up.codes, h, rinv, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4 }) |v| b.add(v);
++    const up_h = if (use_prenorm) s.norm + r0 * wide * 2 else h;
++    for ([_]u64{ act, up.codes, up_h, rinv, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4 }) |v| b.add(v);
+     for ([_]usize{ n, dims, nc }) |v| b.add(cint(v));
+     b.add(eps);
+-    try cuda.launch.launch(k.tiles.hcn_up[ui], .{ .grid = .{ .x = @intCast(cdiv(n, bm_u) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(tk.hcn_up_mt[ui]) }, stream, &b);
++    const up_kernel = if (use_prenorm) k.tiles.hcn_up_norm[ui] else k.tiles.hcn_up[ui];
++    try cuda.launch.launch(up_kernel, .{ .grid = .{ .x = @intCast(cdiv(n, bm_u) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(tk.hcn_up_mt[ui]) }, stream, &b);
+ }
+ 
+ /// The grouped experts on flashnext_fexp.cu's 64-pair tiles (expert_rows' bits), wn column blocks a CTA.
+diff --git a/zig/src/families/flashnext/cuda_zero_slice.zig b/zig/src/families/flashnext/cuda_zero_slice.zig
+index 17e91dc66..f63516652 100644
+--- a/zig/src/families/flashnext/cuda_zero_slice.zig
++++ b/zig/src/families/flashnext/cuda_zero_slice.zig
+@@ -29,7 +29,7 @@ pub const Slices = struct { stride: usize, count: usize };
+ 
+ /// The layer writeback's slices of part: the projection's and the zero slice at cap rows, else its own at n rows.
+ pub fn slices(zero: bool, cap: usize, n: usize, out_slices: usize) Slices {
+-    return if (zero) .{ .stride = cap * dims, .count = 2 } else .{ .stride = n * dims, .count = out_slices };
++    return if (zero) .{ .stride = cap * dims, .count = 0 } else .{ .stride = n * dims, .count = out_slices };
+ }
+ 
+ /// One rank's down kernel and sharedScatter write every MoE slot; another rank needs y cleared for the rank sum.
+diff --git a/zig/src/families/flashnext/cuda_zero_slice_test.zig b/zig/src/families/flashnext/cuda_zero_slice_test.zig
+index adb7a28f7..2b120dad1 100644
+--- a/zig/src/families/flashnext/cuda_zero_slice_test.zig
++++ b/zig/src/families/flashnext/cuda_zero_slice_test.zig
+@@ -117,12 +117,12 @@ const Rig = struct {
+         try r.writeback(zs.slices(p.zero_slices, cap, n, p.out_slices), n, out);
+     }
+ 
+-    /// fn_hc_writeback_slices' branch sum over part: slice 0, then each further slice added in fp32.
++    /// fn_hc_writeback_slices' branch sum over part, with WORLD=0's explicit +0.0f writeback.
+     fn writeback(r: *Rig, sl: zs.Slices, n: usize, out: *std.ArrayList(u32)) !void {
+         _ = r;
+         for (0..n * dims) |i| {
+             var acc: f32 = @bitCast(Emu.mem[i]);
+-            for (1..sl.count) |j| acc += @as(f32, @bitCast(Emu.mem[j * sl.stride + i]));
++            if (sl.count == 0) acc += 0.0 else for (1..sl.count) |j| acc += @as(f32, @bitCast(Emu.mem[j * sl.stride + i]));
+             try out.append(std.testing.allocator, @bitCast(acc));
+         }
+     }

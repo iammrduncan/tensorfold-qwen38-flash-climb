@@ -1,0 +1,69 @@
+From 9a31e549a4a7891d06c3eb43c543d21c25f613be Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Sat, 7 Nov 2026 14:36:46 +0000
+Subject: [PATCH] thermite attempt a-925d70797f5614bb
+
+Default the solo prompt chunk to max(busy, 4096), leaving busy passes unchanged. The 8k/32k/64k prompts then use fewer full passes and reread routed expert weights fewer times, while preserving per-row arithmetic; add host checks for 4096-row batch and MTP scratch bounds.
+---
+ zig/src/families/flashnext/cuda_batch.zig     | 3 ++-
+ zig/src/families/flashnext/cuda_chunk.zig     | 9 +++++----
+ zig/src/families/flashnext/cuda_mtp_draft.zig | 2 ++
+ 3 files changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 9a0831aff..126c5b8b4 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -596,9 +596,10 @@ pub fn Pass(comptime Tri: type) type {
+     };
+ }
+ 
+-test "a pass's scratch at the dense cap stays near a gigabyte and a half" {
++test "a pass's scratch fits at the default and 4096-row solo caps" {
+     _ = @import("cuda_paging_batch_test.zig");
+     try std.testing.expect(Scratch.bytes(default_chunk, .{ .head_rows = default_chunk }) < 2 << 30);
++    try std.testing.expect(Scratch.bytes(4096, .{ .head_rows = parts.head_rows_one }) < 4 << 30);
+     try std.testing.expect(Scratch.bytes(1, .{}) < Scratch.bytes(2, .{}));
+     try std.testing.expect(Scratch.bytes(4096, .{ .lane_reduce = false }) < Scratch.bytes(4096, .{}));
+ }
+diff --git a/zig/src/families/flashnext/cuda_chunk.zig b/zig/src/families/flashnext/cuda_chunk.zig
+index 975b96f34..caf01ff9f 100644
+--- a/zig/src/families/flashnext/cuda_chunk.zig
++++ b/zig/src/families/flashnext/cuda_chunk.zig
+@@ -14,9 +14,9 @@ pub fn chunkRows() !usize {
+     return parseChunk(if (std.c.getenv("TF_FLASHNEXT_CHUNK")) |v| std.mem.span(v) else null);
+ }
+ 
+-/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, `busy` (off); below `busy`, refused.
++/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, at least 4096; below `busy`, refused.
+ pub fn parseSolo(v: ?[]const u8, busy: usize) !usize {
+-    const s = v orelse return busy;
++    const s = v orelse return @max(busy, 4096);
+     const n = parseChunk(s) catch return error.BadChunk;
+     if (n < busy) return error.BadChunk;
+     return n;
+@@ -52,8 +52,9 @@ test "TF_FLASHNEXT_CHUNK takes 1 to the largest measured pass and refuses the re
+     for ([_][]const u8{ "0", "16385", "-1", "4k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseChunk(bad));
+ }
+ 
+-test "TF_FLASHNEXT_CHUNK_SOLO is off unset, takes the busy chunk to the largest pass and refuses the rest" {
+-    try std.testing.expectEqual(@as(usize, 1536), try parseSolo(null, 1536));
++test "TF_FLASHNEXT_CHUNK_SOLO defaults to 4096 rows, takes the busy chunk to the largest pass and refuses the rest" {
++    try std.testing.expectEqual(@as(usize, 4096), try parseSolo(null, 1536));
++    try std.testing.expectEqual(@as(usize, 4096), try parseSolo(null, 3072));
+     try std.testing.expectEqual(@as(usize, 8192), try parseSolo("8192", 1536));
+     try std.testing.expectEqual(@as(usize, 1536), try parseSolo("1536", 1536));
+     for ([_][]const u8{ "1024", "0", "16385", "8k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseSolo(bad, 1536));
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 27dae0a11..4fb6d4189 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -376,6 +376,8 @@ test "a draft at 65,536 tokens and 1,536-row chunks: the head's cache whole, sav
+     try std.testing.expectEqual(head + buffers + half, Draft.bytes(cap, draft_n, rows, .half));
+     try std.testing.expectEqual(@as(usize, 356_905_472), Draft.bytes(cap, draft_n, rows, .full));
+     try std.testing.expectEqual(@as(usize, 280_191_488), Draft.bytes(cap, draft_n, rows, .half));
++    try std.testing.expect(Draft.bytes(cap, draft_n, 4096, .full) < 2 << 30);
++    try std.testing.expect(Draft.bytes(cap, draft_n, 4096, .half) < 2 << 30);
+     // with the stream's own caches at half the heads
+     try std.testing.expectEqual(@as(usize, 1_395_069_440), sizes.seqBytes(cap, .half) + Draft.bytes(cap, draft_n, rows, .half));
+ }

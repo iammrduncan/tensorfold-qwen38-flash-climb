@@ -1,0 +1,56 @@
+From 623250a16267930f45aabdb4ffaf32c7cebca1c3 Mon Sep 17 00:00:00 2001
+From: shadowcodex <1348053+shadowcodex@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:55:04 +0000
+Subject: [PATCH] thermite champion 8 of flash-next-v123-prefill-c19-1: attempt
+ a-075a149391098df7
+
+The judge measured prefill +1.44% against champion 7.
+The attempt's hypothesis, as its worker wrote it: In hc_writeback and hc_writeback_norm, MODE 3 now compares the rounded output bf16 bits with the loaded H bits and skips HOUT stores when equal. This should reduce write traffic on unchanged elements while preserving exact output bytes.
+
+The run recorded it as commit 561d023512acf69e2fcd149f8776f337ace505fb (tree d50189fbb21554271049424edafee357a9fa9cc2).
+---
+ zig/kernels/cuda/flashnext_hc.cu | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 8be682338..c5ae440e2 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -91,10 +91,16 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
+     const int warp = threadIdx.x >> 5;
+     for (int s = 0; s < S; ++s) {
+         const long long at = static_cast<long long>(r) * S * D + static_cast<long long>(s) * D + d;
+-        float hv = bf(H[at]);
++        const __nv_bfloat16 hbits = H[at];
++        float hv = bf(hbits);
+         if constexpr (MODE != 0) {
+             hv = rbf(__fmaf_rn(branch, bf(INJ[r * S + s]), hv));
+-            HOUT[at] = __float2bfloat16_rn(hv);
++            const __nv_bfloat16 out = __float2bfloat16_rn(hv);
++            if constexpr (MODE == 3) {
++                if (__bfloat16_as_ushort(out) != __bfloat16_as_ushort(hbits)) HOUT[at] = out;
++            } else {
++                HOUT[at] = out;
++            }
+         }
+         const float ss = warp_sum(__fmul_rn(hv, hv));
+         if ((threadIdx.x & 31) == 0) red[warp][s] = ss;
+@@ -162,10 +168,16 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+ #pragma unroll
+         for (int s = 0; s < S; ++s) {
+             const long long at = static_cast<long long>(r) * S * D + static_cast<long long>(s) * D + d;
+-            float v = bf(H[at]);
++            const __nv_bfloat16 hbits = H[at];
++            float v = bf(hbits);
+             if constexpr (MODE != 0) {
+                 v = rbf(__fmaf_rn(branch, bf(INJ[r * S + s]), v));
+-                HOUT[at] = __float2bfloat16_rn(v);
++                const __nv_bfloat16 out = __float2bfloat16_rn(v);
++                if constexpr (MODE == 3) {
++                    if (__bfloat16_as_ushort(out) != __bfloat16_as_ushort(hbits)) HOUT[at] = out;
++                } else {
++                    HOUT[at] = out;
++                }
+             }
+             hv[c][s] = v;
+             const float ss = warp_sum(__fmul_rn(v, v));

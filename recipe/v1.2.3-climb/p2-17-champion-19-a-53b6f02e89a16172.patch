@@ -1,0 +1,27 @@
+From a3eea5040f696edb3920267b4e3249bd9f084fc0 Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Sun, 15 Nov 2026 22:47:02 +0000
+Subject: [PATCH] thermite attempt a-53b6f02e89a16172
+
+For automatic HC2 down-tile selection, use mt=4 at exactly 8192 rows, matching the measured 4096-row choice instead of the wave-cost selector's mt=2. The kernel arithmetic is unchanged, so this should preserve exact output while improving the large readout dispatch.
+---
+ zig/src/families/flashnext/cuda_tiles.zig | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index db2867d52..279873b83 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -113,6 +113,12 @@ fn pickDown(n: usize) usize {
+     const sms = 48;
+     const want = knobs.hc2Tile("TF_FLASHNEXT_HC2_DN");
+     for (tk.hcn_down_mt, 0..) |mt, i| if (mt == want) return i;
++    // At the recipe's 8192-row prompt batch, keep the same down tile used by
++    // the measured 4096-row batch. The automatic wave-cost tie-breaker would
++    // otherwise select mt=2 here; the taller tile is faster on this shape.
++    if (n == 8192) {
++        for (tk.hcn_down_mt, 0..) |mt, i| if (mt == 4) return i;
++    }
+     var best: usize = 0;
+     var best_cost: usize = std.math.maxInt(usize);
+     for (tk.hcn_down_mt, 0..) |mt, i| {

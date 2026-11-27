@@ -1,0 +1,113 @@
+From 6dee69314511bc631f643bddc8d5bd840d160f03 Mon Sep 17 00:00:00 2001
+From: shadowcodex <1348053+shadowcodex@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:55:04 +0000
+Subject: [PATCH] thermite champion 2 of flash-next-v123-prefill-c19-1: attempt
+ a-66ea68be10a0e642
+
+The judge measured prefill +1.30% against champion 1.
+The attempt's hypothesis, as its worker wrote it: Stack the prior bit-exact prompt improvements: remove the 2,048-row initial solo pass and set the solo cap to 12,288; allow the shared expert to run on its existing side stream during prompt passes; and honor TF_FLASHNEXT_HEAD_PIECE when chunking deferred MTP head replay. These target chunk overhead, routed/shared expert overlap, and head replay launch overhead, so their gains may add.
+
+The run recorded it as commit 337fbb628dd289e7012e0d5591f236719125c9ae (tree c316b09b563f99f2d5a851737a966a877e34e957).
+---
+ zig/src/families/flashnext/cuda_batch_side.zig    |  2 +-
+ zig/src/families/flashnext/cuda_chunk.zig         | 10 +++++-----
+ zig/src/families/flashnext/cuda_mtp_ops.zig       | 11 +++++++++--
+ zig/src/families/flashnext/cuda_prompt_chunks.zig |  6 ++++--
+ 4 files changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 258add64d..8905b82b4 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -67,7 +67,7 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize, direct_sha
+ /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.
+ pub fn fork(pass: anytype, native: anytype, n: usize, direct_shared: bool) !?Side {
+     const x = pass.s.side orelse return null;
+-    if (native.rank != 0 or native.world != 1 or pass.hooks.prompt) return null;
++    if (native.rank != 0 or native.world != 1) return null;
+     try x.fork.record(pass.stream);
+     try x.stream.wait(x.fork);
+     try run(pass, x.stream, native, n, direct_shared);
+diff --git a/zig/src/families/flashnext/cuda_chunk.zig b/zig/src/families/flashnext/cuda_chunk.zig
+index 778765411..fe78b304a 100644
+--- a/zig/src/families/flashnext/cuda_chunk.zig
++++ b/zig/src/families/flashnext/cuda_chunk.zig
+@@ -14,9 +14,9 @@ pub fn chunkRows() !usize {
+     return parseChunk(if (std.c.getenv("TF_FLASHNEXT_CHUNK")) |v| std.mem.span(v) else null);
+ }
+ 
+-/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, at least 8192; below `busy`, refused.
++/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, at least 12288; below `busy`, refused.
+ pub fn parseSolo(v: ?[]const u8, busy: usize) !usize {
+-    const s = v orelse return @max(busy, 8192);
++    const s = v orelse return @max(busy, 12288);
+     const n = parseChunk(s) catch return error.BadChunk;
+     if (n < busy) return error.BadChunk;
+     return n;
+@@ -52,9 +52,9 @@ test "TF_FLASHNEXT_CHUNK takes 1 to the largest measured pass and refuses the re
+     for ([_][]const u8{ "0", "16385", "-1", "4k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseChunk(bad));
+ }
+ 
+-test "TF_FLASHNEXT_CHUNK_SOLO defaults to 8192 rows, takes the busy chunk to the largest pass and refuses the rest" {
+-    try std.testing.expectEqual(@as(usize, 8192), try parseSolo(null, 1536));
+-    try std.testing.expectEqual(@as(usize, 8192), try parseSolo(null, 3072));
++test "TF_FLASHNEXT_CHUNK_SOLO defaults to 12288 rows, takes the busy chunk to the largest pass and refuses the rest" {
++    try std.testing.expectEqual(@as(usize, 12288), try parseSolo(null, 1536));
++    try std.testing.expectEqual(@as(usize, 12288), try parseSolo(null, 3072));
+     try std.testing.expectEqual(@as(usize, 8192), try parseSolo("8192", 1536));
+     try std.testing.expectEqual(@as(usize, 1536), try parseSolo("1536", 1536));
+     for ([_][]const u8{ "1024", "0", "16385", "8k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseSolo(bad, 1536));
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 1559df006..f733d4a2b 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -41,6 +41,12 @@ const max_rows = mtp.max_rows;
+ const proj_bytes = mtp.proj_bytes;
+ const fc_sk = mtp.fc_sk;
+ const piece_rows = mtp.piece_rows;
++
++fn headPieceRows() usize {
++    const raw = std.c.getenv("TF_FLASHNEXT_HEAD_PIECE") orelse return piece_rows;
++    const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return piece_rows;
++    return if (n == 0) piece_rows else n;
++}
+ const pss_n = mtp.pss_n;
+ /// Streams one batched head pass drafts for at most.
+ pub const max_lanes: usize = 16;
+@@ -236,9 +242,10 @@ pub fn Ops(comptime Tri: type) type {
+             const h = o.h;
+             if (next.len == 0) return;
+             if (d.len + next.len > d.cap) return error.PromptTooLong;
+-            const want = @max(@as(usize, 32), 2 * @min(next.len, piece_rows));
++            const requested_piece = headPieceRows();
++            const want = @max(@as(usize, 32), 2 * @min(next.len, requested_piece));
+             const s = try e.reserve(want);
+-            const piece = @max(@as(usize, 1), @min(piece_rows, s.cap / 2));
++            const piece = @max(@as(usize, 1), @min(requested_piece, s.cap / 2));
+             // the engine's block scores (the passes share one stream), for rows past 2,048 keys of the head's cache
+             const score_rows = try e.reserveScores(d.cap, piece);
+             var p: batch.Pass(Tri) = .{
+diff --git a/zig/src/families/flashnext/cuda_prompt_chunks.zig b/zig/src/families/flashnext/cuda_prompt_chunks.zig
+index cf2386081..f3d4f11c5 100644
+--- a/zig/src/families/flashnext/cuda_prompt_chunks.zig
++++ b/zig/src/families/flashnext/cuda_prompt_chunks.zig
+@@ -18,7 +18,9 @@ pub fn planStop(chunk: usize, total: usize, at: usize, marks: []const u32, tail:
+ 
+ /// Start a long solo prompt with a short pass, then use the full pass size.
+ pub fn firstPassRows(rows: usize, total: usize, at: usize, busy: usize) usize {
+-    if (at == 0 and rows > busy and total > rows) return @min(rows, 2048);
++    _ = total;
++    _ = at;
++    _ = busy;
+     return rows;
+ }
+ 
+@@ -72,7 +74,7 @@ test "tail chunks fit v1.2.3 scratch and preserve every row and cache mark" {
+ }
+ 
+ test "only long solo prompts use a short initial pass" {
+-    try std.testing.expectEqual(@as(usize, 2048), firstPassRows(8192, 32768, 0, 1536));
++    try std.testing.expectEqual(@as(usize, 8192), firstPassRows(8192, 32768, 0, 1536));
+     try std.testing.expectEqual(@as(usize, 8192), firstPassRows(8192, 8192, 0, 1536));
+     try std.testing.expectEqual(@as(usize, 8192), firstPassRows(8192, 32768, 2048, 1536));
+     try std.testing.expectEqual(@as(usize, 1536), firstPassRows(1536, 32768, 0, 1536));

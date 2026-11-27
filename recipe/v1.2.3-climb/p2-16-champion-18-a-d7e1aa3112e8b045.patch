@@ -1,0 +1,63 @@
+From 7c160247cb97ca02e8c099e19ee1e44674adc371 Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Sat, 14 Nov 2026 13:13:29 +0000
+Subject: [PATCH] thermite attempt a-d7e1aa3112e8b045
+
+Pair the independent K and V magnitude reductions in kv8_store so both warp maxima publish through disjoint scratch ranges and share the publication and completion barriers. Each K/V shuffle sequence and cross-warp fmax order remains unchanged, which should preserve cache codes and scales while reducing synchronization from four block barriers to two.
+---
+ zig/kernels/cuda/flashnext_attn.cu | 31 +++++++++++++++++++++---------
+ 1 file changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 96c2ca1b7..8e5fa59ea 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -45,17 +45,28 @@ __device__ __forceinline__ int partner(int d, int half) {
+ // its largest magnitude, so its largest code lies in (128, 256] and nothing saturates (e4m3 holds 448).
+ constexpr int KS = HD + 16;
+ 
+-// A block's largest value, whatever the order (fmaxf drops a NaN: the codes carry it).
+-__device__ __forceinline__ float block_max(float v, float* scratch) {
++// Reduce the independent K and V magnitudes together. Keep each warp's shuffle
++// tree and the cross-warp accumulation order identical to block_max, while
++// publishing both results around a shared pair of block barriers.
++__device__ __forceinline__ void block_max_pair(float k, float v, float* scratch, float& km, float& vm) {
+ #pragma unroll
+-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    for (int o = 16; o > 0; o >>= 1) {
++        k = fmaxf(k, __shfl_xor_sync(0xffffffffu, k, o));
++        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    }
+     const int warps = blockDim.x >> 5;
+-    if ((threadIdx.x & 31) == 0) scratch[threadIdx.x >> 5] = v;
++    if ((threadIdx.x & 31) == 0) {
++        scratch[threadIdx.x >> 5] = k;
++        scratch[8 + (threadIdx.x >> 5)] = v;
++    }
+     __syncthreads();
+-    float m = scratch[0];
+-    for (int w = 1; w < warps; ++w) m = fmaxf(m, scratch[w]);
++    km = scratch[0];
++    vm = scratch[8];
++    for (int w = 1; w < warps; ++w) {
++        km = fmaxf(km, scratch[w]);
++        vm = fmaxf(vm, scratch[8 + w]);
++    }
+     __syncthreads();
+-    return m;
+ }
+ 
+ // The scale's biased exponent, 1 to 254 (a zero row gets 2^-126): cuda_kv.zig scaleExponent. The scale is 2^(e - 127), its
+@@ -75,8 +86,10 @@ __device__ __forceinline__ unsigned char kv8_code(float x) {
+ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsigned char* __restrict__ VC, long long slot, float k,
+                                           float v, float* scratch) {
+     const int d = threadIdx.x;
+-    const int ek = kv8_exponent(block_max(fabsf(k), scratch));
+-    const int ev = kv8_exponent(block_max(fabsf(v), scratch));
++    float kmax, vmax;
++    block_max_pair(fabsf(k), fabsf(v), scratch, kmax, vmax);
++    const int ek = kv8_exponent(kmax);
++    const int ev = kv8_exponent(vmax);
+     KC[slot * KS + d] = kv8_code(__fmul_rn(k, __uint_as_float(static_cast<unsigned>(254 - ek) << 23)));
+     VC[slot * HD + d] = kv8_code(__fmul_rn(v, __uint_as_float(static_cast<unsigned>(254 - ev) << 23)));
+     if (d == 0) *reinterpret_cast<uint4*>(KC + slot * KS + HD) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);

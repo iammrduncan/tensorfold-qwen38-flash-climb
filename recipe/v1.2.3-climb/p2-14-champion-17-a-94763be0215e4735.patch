@@ -1,0 +1,34 @@
+From 3a3468a9152923d4860f1f0f2cfd6270893b5cb1 Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Thu, 12 Nov 2026 06:34:09 +0000
+Subject: [PATCH] thermite attempt a-94763be0215e4735
+
+Replace FUSE's per-iteration modulo boundary test with a next-slice counter, avoiding repeated remainder bookkeeping while preserving the same accumulator resets and ordered slice folds; this may improve prefill if the compiler has not already simplified the check.
+---
+ zig/kernels/cuda/qmmf.cu | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 247644bac..4042c182f 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -117,9 +117,10 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
+         if (s < per) load(s, g0 + s);
+         commit();
+     }
++    int fuse_boundary = slice_groups;
+     for (int it = 0; it < per; ++it) {
+         if constexpr (FUSE) {
+-            if (it > 0 && it % slice_groups == 0) {
++            if (it == fuse_boundary) {
+ #pragma unroll
+                 for (int i = 0; i < T::MT; ++i)
+ #pragma unroll
+@@ -129,6 +130,7 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
+                             tot[i][j][e] = it == slice_groups ? acc[i][j][e] : tot[i][j][e] + acc[i][j][e];
+                             acc[i][j][e] = 0.0f;
+                         }
++                fuse_boundary += slice_groups;
+             }
+         }
+         wait<STAGES - 2>();

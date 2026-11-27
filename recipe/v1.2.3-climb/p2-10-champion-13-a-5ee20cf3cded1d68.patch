@@ -1,0 +1,172 @@
+From 77b57c9f61ede56480a50f9513c873a7c9baeb96 Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Tue, 10 Nov 2026 13:10:30 +0000
+Subject: [PATCH] thermite attempt a-5ee20cf3cded1d68
+
+Use two stages for the fused 64x64 MXFP8 tile and request its actual 24,832-byte shared-memory footprint, enabling three resident CTAs instead of two; add both F32 output instances and match their loader names so the kernel loads. Pipeline depth changes staging only, preserving the MMA, scale, fold, and epilogue arithmetic.
+---
+ zig/kernels/cuda/qmmf.cu |  2 ++
+ zig/src/cuda/qmmf.zig    | 72 +++++++++++++++++++++++++++++-----------
+ 2 files changed, 55 insertions(+), 19 deletions(-)
+
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index c408a7388..247644bac 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -315,6 +315,7 @@ template __global__ void qmmf_kernel<MXFP8, 32, 64, 1, 4, 4, false, true, false>
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 2, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 128, 1, 8, 3, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ 
+ // The instances the Zig launchers load by name (the Python host instantiates these through its launch switch).
+@@ -375,6 +376,7 @@ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, false, false>
+ template __global__ void qmmf_kernel<MXFP8, 64, 128, 1, 8, 3, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 2, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<FP8G, 32, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 2466439ea..22f1ff84d 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -27,6 +27,14 @@ fn modeIndex(mode: Mode) usize {
+ 
+ /// The dynamic shared bytes of a BM-row tile (qmmf.cu Tile<MODE, BM, 64, 1, 4, 4>::SMEM).
+ pub fn sharedBytes(mode: Mode, bm: u32) u32 {
++    return sharedBytesForStages(mode, bm, 4);
++}
++
++fn fusedSharedBytes(mode: Mode, bm: u32) u32 {
++    return sharedBytesForStages(mode, bm, if (mode == .mxfp8) 2 else 4);
++}
++
++fn sharedBytesForStages(mode: Mode, bm: u32, stages: u32) u32 {
+     const w: u32 = switch (mode) {
+         .fp4 => bn * group / 2,
+         .fp8, .mxfp8, .fp8g => bn * group,
+@@ -35,7 +43,7 @@ pub fn sharedBytes(mode: Mode, bm: u32) u32 {
+     const s: u32 = if (mode == .fp4 or mode == .fp8g) bn * 4 else if (mode == .mxfp8) bn * 2 else 0;
+     const stage = (bm * group * 2 + w + s + 127) / 128 * 128;
+     const partials = (bm / 16) * 2 * 4 * threads * 4;
+-    return @max(4 * stage, partials);
++    return @max(stages * stage, partials);
+ }
+ 
+ /// K slices for an (n, k) weight, from the shape alone so a row's bits never depend on the row count (qmm.split_k).
+@@ -93,18 +101,19 @@ fn symbol(
+     comptime bm: u32,
+     comptime cluster: bool,
+     comptime fused: bool,
+-    comptime wide: bool,
++    comptime f32_out: bool,
++    comptime stages: u32,
+ ) [:0]const u8 {
+-    const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi{d}ELi64ELi1ELi4ELi4ELb{d}ELb{d}ELb{d}" ++
++    const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi{d}ELi64ELi1ELi4ELi{d}ELb{d}ELb{d}ELb{d}" ++
+         "EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+-    const flags = .{ @intFromBool(wide), @intFromBool(cluster), @intFromBool(fused) };
+-    return std.fmt.comptimePrint(name, .{ @backingInt(mode), bm, flags[0], flags[1], flags[2] });
++    const flags = .{ @intFromBool(f32_out), @intFromBool(cluster), @intFromBool(fused) };
++    return std.fmt.comptimePrint(name, .{ @backingInt(mode), bm, stages, flags[0], flags[1], flags[2] });
+ }
+ 
+ /// The 16-row tile at 32 columns a block (MXFP8 and BF16): plain, then with a cluster.
+-fn halfSymbol(comptime mode: Mode, comptime cluster: bool, comptime wide: bool) [:0]const u8 {
++fn halfSymbol(comptime mode: Mode, comptime cluster: bool, comptime f32_out: bool) [:0]const u8 {
+     const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi16ELi32ELi1ELi4ELi4ELb{d}ELb{d}ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+-    return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(wide), @intFromBool(cluster) });
++    return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(f32_out), @intFromBool(cluster) });
+ }
+ 
+ /// The 64x128 MXFP8 prompt tile, with one warp row and eight warp columns.
+@@ -149,15 +158,16 @@ const row_tiles = [_]u32{ 16, 32, 64 };
+ /// What a call writes: bf16 rows, or the fp32 sums unrounded (a tensor-parallel rank's partial rows).
+ pub const Out = enum { bf16, f32 };
+ 
+-fn loadTiles(mod: Module, comptime mode: Mode, comptime wide: bool) ![7]Function {
++fn loadTiles(mod: Module, comptime mode: Mode, comptime f32_out: bool) ![7]Function {
+     var set: [7]Function = undefined;
+     inline for (row_tiles, 0..) |bm, ti| inline for (.{ false, true }, 0..) |cl, ci| {
+-        const f = try mod.function(symbol(mode, bm, cl, false, wide));
++        const f = try mod.function(symbol(mode, bm, cl, false, f32_out, 4));
+         try f.allowDynamicShared(sharedBytes(mode, bm));
+         set[ti * 2 + ci] = f;
+     };
+-    set[6] = try mod.function(symbol(mode, 64, false, true, wide));
+-    try set[6].allowDynamicShared(sharedBytes(mode, 64));
++    const stages: u32 = if (mode == .mxfp8) 2 else 4;
++    set[6] = try mod.function(symbol(mode, 64, false, true, f32_out, stages));
++    try set[6].allowDynamicShared(fusedSharedBytes(mode, 64));
+     return set;
+ }
+ 
+@@ -189,8 +199,8 @@ pub const Lane = struct {
+             l.f32_fns[mi] = try loadTiles(mod, mode, true);
+         }
+         for (&l.reduce, reduce_symbols) |*f, name| f.* = try mod.function(name);
+-        inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ false, true }, 0..) |cl, ci| {
+-            const f = try mod.function(halfSymbol(mode, cl, wide));
++        inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |f32_out, oi| inline for (.{ false, true }, 0..) |cl, ci| {
++            const f = try mod.function(halfSymbol(mode, cl, f32_out));
+             try f.allowDynamicShared(halfShared(mode));
+             l.half[mi][oi][ci] = f;
+         };
+@@ -253,7 +263,7 @@ pub const Lane = struct {
+         try launch_.launch(f, .{
+             .grid = .{ .x = @intCast(rows_t * ((w.n + tile_cols - 1) / tile_cols)), .y = 1, .z = if (p.fused) 1 else p.sk },
+             .block = .{ .x = if (wide) 256 else threads, .y = 1, .z = 1 },
+-            .shared = if (wide) wide_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
++            .shared = if (wide) wide_shared else if (half) halfShared(w.mode) else if (p.fused) fusedSharedBytes(w.mode, p.bm) else sharedBytes(w.mode, p.bm),
+             .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
+         }, s, &args);
+         if (p.reduce) {
+@@ -312,6 +322,7 @@ test "tile shared bytes, slices and row tiles as the Python host picks them" {
+     try std.testing.expectEqual(@as(u32, 25088), sharedBytes(.mxfp8, 16));
+     try std.testing.expectEqual(@as(u32, 33280), sharedBytes(.mxfp8, 32));
+     try std.testing.expectEqual(@as(u32, 49664), sharedBytes(.mxfp8, 64));
++    try std.testing.expectEqual(@as(u32, 24832), fusedSharedBytes(.mxfp8, 64));
+     try std.testing.expectEqual(@as(u32, 17408), sharedBytes(.fp4, 16));
+     try std.testing.expectEqual(@as(u32, 25600), sharedBytes(.fp4, 32));
+     try std.testing.expectEqual(@as(u32, 41984), sharedBytes(.fp4, 64));
+@@ -354,9 +365,32 @@ test "a cut weight pinned to the whole weight's K slices plans as the whole one
+ }
+ 
+ test "instance names are qmmf.cu's" {
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, 64, false, true, true));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 16, true, false, false));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi3ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp8g, 16, true, false, false));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 64, false, true, false));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi32ELi64ELi1ELi4ELi4ELb1ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 32, true, false, true));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, 64, false, true, true, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 16, true, false, false, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi3ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp8g, 16, true, false, false, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 64, false, true, false, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi32ELi64ELi1ELi4ELi4ELb1ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 32, true, false, true, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi64ELi64ELi1ELi4ELi2ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 64, false, true, true, 2));
++}
++
++test "every requested qmmf instance is in the built fatbin" {
++    if (!kernels.available) return error.SkipZigTest;
++    inline for (modes) |mode| inline for (row_tiles) |bm| inline for (.{ false, true }) |cluster| inline for (.{ false, true }) |f32_out| {
++        const name = symbol(mode, bm, cluster, false, f32_out, 4);
++        try std.testing.expect(std.mem.indexOf(u8, kernels.qmmf, name) != null);
++    };
++    inline for (modes) |mode| inline for (.{ false, true }) |f32_out| {
++        const stages: u32 = if (mode == .mxfp8) 2 else 4;
++        const name = symbol(mode, 64, false, true, f32_out, stages);
++        try std.testing.expect(std.mem.indexOf(u8, kernels.qmmf, name) != null);
++    };
++    inline for (.{ Mode.mxfp8, Mode.bf16 }) |mode| inline for (.{ false, true }) |f32_out| inline for (.{ false, true }) |cluster| {
++        const name = halfSymbol(mode, cluster, f32_out);
++        try std.testing.expect(std.mem.indexOf(u8, kernels.qmmf, name) != null);
++    };
++    inline for (.{ false, true }) |f32_out| {
++        const name = wideSymbol(f32_out);
++        try std.testing.expect(std.mem.indexOf(u8, kernels.qmmf, name) != null);
++    }
++    for (reduce_symbols) |name| try std.testing.expect(std.mem.indexOf(u8, kernels.qmmf, name) != null);
+ }

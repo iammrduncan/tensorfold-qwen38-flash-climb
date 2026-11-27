@@ -1,0 +1,78 @@
+From 1838face2a73a5a256ff38447b60f07369cfe1c3 Mon Sep 17 00:00:00 2001
+From: shadowcodex <1348053+shadowcodex@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:55:04 +0000
+Subject: [PATCH] thermite champion 6 of flash-next-v123-prefill-c19-1: attempt
+ a-09a80b33ce0e6839
+
+The judge measured prefill +5.36% against champion 5.
+The attempt's hypothesis, as its worker wrote it: For mt=4 HC2 readouts in tiles.readoutNative, fuse MODE4 writeback with normalization into s.norm and use the existing fn_hcn_dv2_4_nx no-transform down kernel. Its down projection can consume the rounded normalized BF16 values directly and avoids repeating the shared-memory normalization work while preserving the current mt=2/3 path.
+
+The run recorded it as commit 8763e50be58d6ee9c3fcdc49699b688e620e9084 (tree b186ffad5f0427cc23693efad6ad2a22f5f3aee9).
+---
+ zig/src/families/flashnext/cuda_batch.zig |  6 +++---
+ zig/src/families/flashnext/cuda_tiles.zig | 10 +++++++---
+ 2 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index a2249f7fb..3bf95288d 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -472,7 +472,7 @@ pub fn Pass(comptime Tri: type) type {
+             const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
+             self.zero_slices = false;
+             if (self.hc2Eligible(lw.mlp_hc, n, .{})) {
+-                try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++                try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                 try tiles.readoutNative(self.tri, self.k, self.stream, s, lw.mlp_hc, 0, n);
+             } else if (hc.fuses(self, lw.mlp_hc, n, .{})) {
+                 try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+@@ -674,7 +674,7 @@ pub fn Pass(comptime Tri: type) type {
+                     continue;
+                 }
+                 if (self.hc2Eligible(lw.attn_hc, n, keep.attn_hc)) {
+-                    try self.writeback(0, n);
++                    try hc.writebackNorm(self, lw.attn_hc, 0, n);
+                     try tiles.readoutNative(self.tri, self.k, self.stream, self.s, lw.attn_hc, 0, n);
+                 } else if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
+                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
+@@ -693,7 +693,7 @@ pub fn Pass(comptime Tri: type) type {
+                 const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
+                 self.zero_slices = false;
+                 if (self.hc2Eligible(lw.mlp_hc, n, keep.mlp_hc)) {
+-                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                     try tiles.readoutNative(self.tri, self.k, self.stream, self.s, lw.mlp_hc, 0, n);
+                 } else if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
+                     try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 279873b83..6c969aefc 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -132,7 +132,7 @@ fn pickDown(n: usize) usize {
+ }
+ 
+ /// Rows [r0, r0 + n)'s native read-out in three launches (nativeFused weights): the down projection over the streams normed in
+-/// shared memory, fn_hc_reduce_act, the up projection with its mix: the five-launch chain's bytes, no normed rows in memory.
++/// shared memory, fn_hc_reduce_act, the up projection with its mix.
+ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Scratch, hc_w: HcW, r0: usize, n: usize) !void {
+     const down = hc_w.down.native.?;
+     const up = hc_w.up.native.?;
+@@ -147,12 +147,16 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
+     const rinv = s.rinv + r0 * streams * 4;
+     try tri.hcRinv(pss, rinv, eps, n, dims, nc, streams);
+     var a: cuda.Args = .{};
+-    for ([_]u64{ h, rinv, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
++    const mt = tk.hcn_down_mt[di];
++    const use_prenorm = mt == 4;
++    const h_down = if (use_prenorm) s.norm + r0 * wide * 2 else h;
++    for ([_]u64{ h_down, rinv, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
+     const down_n: usize = @intCast(down.n);
+     const down_k: usize = @intCast(down.k);
+     for ([_]usize{ n, down_n, down_k, cuda.qmmf.splitK(down_n, down_k), dims, nc, streams }) |v| a.add(cint(v));
+     a.add(eps);
+-    try cuda.launch.launch(k.tiles.hcn_down[di], .{ .grid = .{ .x = @intCast(cdiv(n, bm_d) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(tk.hcn_down_mt[di]) }, stream, &a);
++    const down_kernel = if (use_prenorm) k.tiles.hcn_dv2[3] else k.tiles.hcn_down[di];
++    try cuda.launch.launch(down_kernel, .{ .grid = .{ .x = @intCast(cdiv(n, bm_d) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(mt) }, stream, &a);
+     try tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+     const ui = pickTile(&tk.hcn_up_mt, "TF_FLASHNEXT_HC2_UP", 3);
+     const bm_u = 16 * tk.hcn_up_mt[ui];

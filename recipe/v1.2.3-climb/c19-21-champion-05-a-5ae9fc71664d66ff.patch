@@ -1,0 +1,141 @@
+From 99d6b3da0d44fe6a3af9d0586bf6bf3332f8c92a Mon Sep 17 00:00:00 2001
+From: shadowcodex <1348053+shadowcodex@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:55:04 +0000
+Subject: [PATCH] thermite champion 5 of flash-next-v123-prefill-c19-1: attempt
+ a-5ae9fc71664d66ff
+
+The judge measured prefill +1.46% against champion 4.
+The attempt's hypothesis, as its worker wrote it: Use CUDA 13.2's native e4m3x2-to-bf16x2 conversion for the wide dense MXFP8 prompt tile by instantiating that tile in the sm_121a ck_experts image, while leaving qmmf's normal kernels on the software fallback. The target build succeeds, and cuobjdump lists tf_ck_native_cvt plus both wide kernel symbols loaded by Zig.
+
+The run recorded it as commit 29fe6d9783f3e21c301e8ad94413533496be61e5 (tree 3a45428260451f93e03b5d9865114a93afb21a1a).
+---
+ zig/kernels/cuda/ck_experts.cu | 12 ++++++++++++
+ zig/kernels/cuda/qmmf.cu       | 13 ++++++++++++-
+ zig/src/cuda/qmmf.zig          | 11 ++++++++++-
+ 3 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/ck_experts.cu b/zig/kernels/cuda/ck_experts.cu
+index a52a8f132..dc25062a1 100644
+--- a/zig/kernels/cuda/ck_experts.cu
++++ b/zig/kernels/cuda/ck_experts.cu
+@@ -8,6 +8,15 @@
+ #include "nvfp4q.cuh"
+ #include "common/qmm_frag.cuh"
+ 
++// The dense MXFP8 tile can use PTX 9.2 only in this sm_121a image.
++#if (__CUDACC_VER_MAJOR__ > 13) || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
++#define TF_QMMF_NATIVE_E4M3_CVT 1
++extern "C" __device__ int tf_ck_native_cvt = 1;
++#else
++extern "C" __device__ int tf_ck_native_cvt = 0;
++#endif
++#define TF_QMMF_DENSE_ONLY 1
++
+ namespace tf_ck4 {
+ 
+ __device__ __forceinline__ float bf(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+@@ -22,6 +31,9 @@ __device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a
+ 
+ }  // namespace tf_ck4
+ 
++// Reuse qmmf's tile body and instantiate its dense MXFP8 prompt tile in this sm_121a image.
++#include "qmmf.cu"
++
+ // Row r's 16-input block b: an e4m3 scale e4m3(g * amax / 6) at scales[r][b], codes e2m1(x * g / scale) at codes[r].
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_ck_quant4(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K, float g, uint8_t* __restrict__ codes,
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 4042c182f..6e67d1ac1 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -17,11 +17,18 @@ enum Mode : int { FP4 = 0, FP8 = 1, MXFP8 = 2, FP8G = 3, BF16 = 4 };
+ constexpr int GS = 64;
+ 
+ __device__ __forceinline__ uint32_t fp8pair(uint32_t w) {
++#if defined(TF_QMMF_NATIVE_E4M3_CVT)
++    const uint16_t pair = static_cast<uint16_t>(w);
++    uint32_t r;
++    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;\n" : "=r"(r) : "h"(pair));
++    return r;
++#else
+     const uint32_t x = (w & 0xFFu) | ((w & 0xFF00u) << 8);
+     const uint32_t t = ((x & 0x007F007Fu) << 4) | ((x & 0x00800080u) << 8);
+     uint32_t r;
+     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7B807B80u), "r"(0x80008000u));
+     return r;
++#endif
+ }
+ 
+ // UE8M0 has no zero encoding: byte 0 is 2^-127, byte 255 is NaN.
+@@ -310,6 +317,10 @@ __global__ void reduce_kernel(const float* __restrict__ part, void* __restrict__
+     else reinterpret_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(acc);
+ }
+ 
++#if defined(TF_QMMF_DENSE_ONLY)
++template __global__ void qmmf_kernel<MXFP8, 64, 128, 1, 8, 3, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<MXFP8, 64, 128, 1, 8, 3, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++#else
+ template __global__ void qmmf_kernel<MXFP8, 16, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 16, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 32, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+@@ -318,7 +329,6 @@ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, false
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 2, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+-template __global__ void qmmf_kernel<MXFP8, 64, 128, 1, 8, 3, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ 
+ // The instances the Zig launchers load by name (the Python host instantiates these through its launch switch).
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+@@ -420,5 +430,6 @@ template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, true, true, false>(c
+ template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void reduce_kernel<true>(const float* __restrict__, void* __restrict__, long long, int, float);
+ template __global__ void reduce_kernel<false>(const float* __restrict__, void* __restrict__, long long, int, float);
++#endif
+ 
+ }
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 22f1ff84d..c65a5c80f 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -173,6 +173,7 @@ fn loadTiles(mod: Module, comptime mode: Mode, comptime f32_out: bool) ![7]Funct
+ 
+ pub const Lane = struct {
+     mod: Module,
++    ck_mod: Module,
+     fns: [modes.len][7]Function, // per mode: lane16, lane16c, lane32, lane32c, lane64, lane64c, fused
+     f32_fns: [modes.len][7]Function,
+     reduce: [2]Function, // by Out
+@@ -185,8 +186,11 @@ pub const Lane = struct {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var mod = try Module.load(d, kernels.qmmf);
+         errdefer mod.unload();
++        var ck_mod = try Module.load(d, kernels.ck_experts);
++        errdefer ck_mod.unload();
+         var l: Lane = .{
+             .mod = mod,
++            .ck_mod = ck_mod,
+             .fns = undefined,
+             .f32_fns = undefined,
+             .reduce = undefined,
+@@ -205,15 +209,20 @@ pub const Lane = struct {
+             l.half[mi][oi][ci] = f;
+         };
+         inline for (.{ false, true }, 0..) |f32_out, oi| {
+-            l.wide[oi] = try mod.function(wideSymbol(f32_out));
++            l.wide[oi] = try ck_mod.function(wideSymbol(f32_out));
+             try l.wide[oi].allowDynamicShared(wide_shared);
+         }
++        const cvt = try ck_mod.global("tf_ck_native_cvt");
++        var native_cvt: i32 = 0;
++        try d.check(d.api.cuMemcpyDtoH_v2(&native_cvt, cvt.ptr, @sizeOf(i32)), "cuMemcpyDtoH");
++        std.log.info("qmmf dense MXFP8 native e4m3x2 conversion: {d}", .{native_cvt});
+         l.half_below = halfBelow();
+         return l;
+     }
+ 
+     pub fn unload(l: *Lane) void {
+         l.mod.unload();
++        l.ck_mod.unload();
+     }
+ 
+     /// Slice partials a call needs (fp32 [sk][m][n]) when it reduces them, else 0.

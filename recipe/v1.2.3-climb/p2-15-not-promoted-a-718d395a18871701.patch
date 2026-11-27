@@ -1,0 +1,90 @@
+From c30a2df722cc3361421c76099d29d1ed02a13c42 Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Sat, 14 Nov 2026 10:32:11 +0000
+Subject: [PATCH] thermite attempt a-718d395a18871701
+
+Port the solo prompt chunk scheduling: default solo passes grow from 4096 to 8192 rows, while long solo prompts start with a 2048-row pass and warm ahead using the full next-pass size. This should overlap cold first-row work and reduce later routed-expert rereads and chunk overhead without changing arithmetic.
+---
+ zig/src/families/flashnext/cuda_chunk.zig         | 10 +++++-----
+ zig/src/families/flashnext/cuda_lanes.zig         |  9 +++++++--
+ zig/src/families/flashnext/cuda_prompt_chunks.zig | 13 +++++++++++++
+ 3 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_chunk.zig b/zig/src/families/flashnext/cuda_chunk.zig
+index caf01ff9f..778765411 100644
+--- a/zig/src/families/flashnext/cuda_chunk.zig
++++ b/zig/src/families/flashnext/cuda_chunk.zig
+@@ -14,9 +14,9 @@ pub fn chunkRows() !usize {
+     return parseChunk(if (std.c.getenv("TF_FLASHNEXT_CHUNK")) |v| std.mem.span(v) else null);
+ }
+ 
+-/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, at least 4096; below `busy`, refused.
++/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, at least 8192; below `busy`, refused.
+ pub fn parseSolo(v: ?[]const u8, busy: usize) !usize {
+-    const s = v orelse return @max(busy, 4096);
++    const s = v orelse return @max(busy, 8192);
+     const n = parseChunk(s) catch return error.BadChunk;
+     if (n < busy) return error.BadChunk;
+     return n;
+@@ -52,9 +52,9 @@ test "TF_FLASHNEXT_CHUNK takes 1 to the largest measured pass and refuses the re
+     for ([_][]const u8{ "0", "16385", "-1", "4k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseChunk(bad));
+ }
+ 
+-test "TF_FLASHNEXT_CHUNK_SOLO defaults to 4096 rows, takes the busy chunk to the largest pass and refuses the rest" {
+-    try std.testing.expectEqual(@as(usize, 4096), try parseSolo(null, 1536));
+-    try std.testing.expectEqual(@as(usize, 4096), try parseSolo(null, 3072));
++test "TF_FLASHNEXT_CHUNK_SOLO defaults to 8192 rows, takes the busy chunk to the largest pass and refuses the rest" {
++    try std.testing.expectEqual(@as(usize, 8192), try parseSolo(null, 1536));
++    try std.testing.expectEqual(@as(usize, 8192), try parseSolo(null, 3072));
+     try std.testing.expectEqual(@as(usize, 8192), try parseSolo("8192", 1536));
+     try std.testing.expectEqual(@as(usize, 1536), try parseSolo("1536", 1536));
+     for ([_][]const u8{ "1024", "0", "16385", "8k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseSolo(bad, 1536));
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index e36016b49..dca8f5182 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -369,9 +369,14 @@ pub fn Namespace(comptime Tri: type) type {
+                 }
+                 const pass_rows = @import("cuda_chunk.zig").passRows(&self.lanes, l, self.engine.chunk, self.engine.busy_chunk);
+                 const rows = if (s.prompt_logprobs != null) @min(pass_rows, prompt_logprobs.max_rows) else pass_rows;
+-                const stop = planStop(rows, ids.len, at, s.reuse.marks, tail());
++                const first_rows = if (s.prompt_logprobs == null)
++                    @import("cuda_prompt_chunks.zig").firstPassRows(rows, ids.len, at, self.engine.busy_chunk)
++                else
++                    rows;
++                const stop = planStop(first_rows, ids.len, at, s.reuse.marks, tail());
+                 const last = stop == ids.len;
+-                prefetch.warmNext(&self.engine.ngram, &l.ahead_to, ids, l.seq.history[0..], at, stop, rows);
++                const warm_rows = if (first_rows < rows) rows else first_rows;
++                prefetch.warmNext(&self.engine.ngram, &l.ahead_to, ids, l.seq.history[0..], at, stop, warm_rows);
+                 if (s.prompt_logprobs) |k| {
+                     if (self.ranks != null or l.draft != null) return error.PromptLogprobsUnsupported;
+                     const r = try self.promptScores();
+diff --git a/zig/src/families/flashnext/cuda_prompt_chunks.zig b/zig/src/families/flashnext/cuda_prompt_chunks.zig
+index ed828e3b0..cf2386081 100644
+--- a/zig/src/families/flashnext/cuda_prompt_chunks.zig
++++ b/zig/src/families/flashnext/cuda_prompt_chunks.zig
+@@ -16,6 +16,12 @@ pub fn planStop(chunk: usize, total: usize, at: usize, marks: []const u32, tail:
+     return stop;
+ }
+ 
++/// Start a long solo prompt with a short pass, then use the full pass size.
++pub fn firstPassRows(rows: usize, total: usize, at: usize, busy: usize) usize {
++    if (at == 0 and rows > busy and total > rows) return @min(rows, 2048);
++    return rows;
++}
++
+ fn plan(chunk: usize, total: usize, marks: []const u32, tail: usize, out: []usize) []usize {
+     var at: usize = 0;
+     var n: usize = 0;
+@@ -64,3 +70,10 @@ test "tail chunks fit v1.2.3 scratch and preserve every row and cache mark" {
+     }
+     try std.testing.expectEqual(marks.len, marked);
+ }
++
++test "only long solo prompts use a short initial pass" {
++    try std.testing.expectEqual(@as(usize, 2048), firstPassRows(8192, 32768, 0, 1536));
++    try std.testing.expectEqual(@as(usize, 8192), firstPassRows(8192, 8192, 0, 1536));
++    try std.testing.expectEqual(@as(usize, 8192), firstPassRows(8192, 32768, 2048, 1536));
++    try std.testing.expectEqual(@as(usize, 1536), firstPassRows(1536, 32768, 0, 1536));
++}

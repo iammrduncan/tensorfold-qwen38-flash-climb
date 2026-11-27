@@ -1,0 +1,317 @@
+From afe44c6236ac46a9f768fd258b631a7fb5fb46ab Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Wed, 11 Nov 2026 02:51:46 +0000
+Subject: [PATCH] thermite attempt a-547c2aa2ca3418ca
+
+Defer contiguous MTP prompt-head work in a persistent 65,536-row device staging buffer until draft consumption or snapshot save; clear ownership on reset and before restore, and remove the per-chunk completion drain for drafted logits-free prompt passes. This moves head work off the prompt critical path and lets host gather overlap main-model chunk execution while preserving row order and cache arithmetic.
+---
+ zig/src/families/flashnext/cuda_lanes.zig     |  5 +-
+ .../families/flashnext/cuda_lanes_load.zig    |  1 +
+ .../families/flashnext/cuda_lanes_snap.zig    |  1 +
+ zig/src/families/flashnext/cuda_mtp_draft.zig |  4 ++
+ zig/src/families/flashnext/cuda_mtp_ops.zig   | 57 ++++++++++++++++++-
+ zig/src/families/flashnext/cuda_mtp_stage.zig | 44 ++++++++++++++
+ zig/src/families/flashnext/cuda_prompt.zig    |  6 +-
+ zig/src/families/flashnext/cuda_snap.zig      | 28 ++++++++-
+ 8 files changed, 142 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_mtp_stage.zig
+
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index c9317fcda..e36016b49 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -430,7 +430,10 @@ pub fn Namespace(comptime Tri: type) type {
+ 
+         fn dropLane(self: *Cuda, l: *Lane) void {
+             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+-            if (l.draft) |*d| d.deinit();
++            if (l.draft) |*d| {
++                d.reset();
++                d.deinit();
++            }
+             if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
+             // the blocks after both: a state / spare swap may have left views of each in the other
+             if (l.part_draft) |b| Parts.give(&self.parts.drafts, self.gpa, b);
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 200ab5bce..aec468a42 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -101,6 +101,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     errdefer own.logits.free();
+     own.lanes = .empty;
+     own.next = 0;
++    if (own.head != null) own.engine.mtp_deferred = try @import("cuda_mtp_stage.zig").reserve(gpa, driver);
+     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
+     const kv = own.engine.kv;
+     // fp8 caches are each stream's own (pages are refused with them above); bf16 ones may be the page diagnostic's
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index d4da7c7a0..c7c3fd4b3 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -23,6 +23,7 @@ pub fn Snaps(comptime Cuda: type) type {
+                 if (l.draft != null) return error.TensorRankDraftSnapshotUnavailable;
+                 return try r.save(&l.seq);
+             }
++            if (l.draft) |*d| try self.ops().flushDeferred(d);
+             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
+             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
+             return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null);
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 5a070f3aa..f74701ad0 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -9,6 +9,7 @@ const gdn = @import("cuda_gdn.zig");
+ const mtp = @import("cuda_mtp.zig");
+ const pages = @import("cuda_pages.zig");
+ const kv_format = @import("cuda_kv.zig");
++const mtp_stage = @import("cuda_mtp_stage.zig");
+ 
+ const dims = wt.dims;
+ const streams = wt.streams;
+@@ -68,6 +69,8 @@ pub const Draft = struct {
+     pooled: cuda.DeviceBuffer,
+     /// The cache's pages (a pool lane's: its stream's, the layer after the model's), or contiguous.
+     pg: @import("cuda_glue.zig").Pg = .{},
++    /// Engine staging buffer holding this cache's not-yet-replayed prompt rows, if any.
++    mtp_deferred: ?*mtp_stage.Buffer = null,
+     /// Entries the head's cache holds (Python mtp_len), the last `drafted` of them a chain's.
+     len: usize = 0,
+     drafted: usize = 0,
+@@ -362,6 +365,7 @@ pub const Draft = struct {
+ 
+     /// Drop the head's cache (a new prompt).
+     pub fn reset(d: *Draft) void {
++        if (d.mtp_deferred) |b| b.discard(d.kc.ptr);
+         d.len = 0;
+         d.drafted = 0;
+         d.rows = 0;
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index f63082d40..f1fe9f5b1 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -104,7 +104,7 @@ pub fn Ops(comptime Tri: type) type {
+             const last = stop == ids.len;
+             try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true });
+             const head_to = @min(stop, ids.len - 1);
+-            if (head_to > at) try o.forwardHead(d, ids[at + 1 .. head_to + 1], d.streams.ptr, false);
++            if (head_to > at) try o.forwardHeadDeferred(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
+             if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;
+         }
+ 
+@@ -121,6 +121,59 @@ pub fn Ops(comptime Tri: type) type {
+ 
+         /// The head over `next.len` rows of streams `rows`: cache at d.len, last row in d.out, scores in d.dlogits.
+         pub fn forwardHead(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool) !void {
++            try o.flushDeferred(d);
++            return o.forwardHeadImpl(d, next, rows, scores);
++        }
++
++        /// Queue prompt head inputs in the engine buffer; replay overflow inline.
++        fn forwardHeadDeferred(o: Self, d: *Draft, next: []const u32, rows: u64) !void {
++            const b = &o.e.mtp_deferred;
++            if (next.len == 0) return;
++            if (d.pg.pt != 0 or b.storage == null or b.cap == 0) return o.forwardHeadImpl(d, next, rows, false);
++            if (b.owner) |owner| if (owner != d.kc.ptr) return o.forwardHeadImpl(d, next, rows, false);
++            if (d.len + next.len > d.cap) return error.PromptTooLong;
++            if (b.n + next.len > b.cap) try o.flushDeferred(d);
++            const room = b.cap - b.n;
++            const queued = @min(next.len, room);
++            const inline_n = next.len - queued;
++            if (inline_n > 0) {
++                try o.forwardHeadImpl(d, next[0..inline_n], rows, false);
++                if (queued == 0) return;
++            }
++            if (b.owner == null) {
++                b.from = d.len;
++                b.owner = d.kc.ptr;
++                d.mtp_deferred = b;
++            }
++            const start = b.n;
++            const st = d.stream orelse return error.MissingStream;
++            const row_bytes = @import("cuda_mtp_stage.zig").row_bytes;
++            try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(
++                b.storage.?.ptr + start * row_bytes,
++                rows + inline_n * wide * 2,
++                queued * row_bytes,
++                st.handle,
++            ), "cuMemcpyDtoDAsync");
++            @memcpy(b.ids[start..][0..queued], next[inline_n..]);
++            b.n += queued;
++            d.len += queued;
++        }
++
++        /// Replay this draft's queued prompt rows in order before any consumer or buffer reuse.
++        pub fn flushDeferred(o: Self, d: *Draft) !void {
++            const b = &o.e.mtp_deferred;
++            if (b.owner == null or b.n == 0 or b.owner.? != d.kc.ptr) return;
++            const end = d.len;
++            const n = b.n;
++            b.owner = null;
++            b.n = 0;
++            d.len = b.from;
++            try o.forwardHeadImpl(d, b.ids[0..n], b.storage.?.ptr, false);
++            if (d.len != end) return error.PositionMismatch;
++        }
++
++        /// Original head computation, also used to replay buffered prompt inputs.
++        fn forwardHeadImpl(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool) !void {
+             const e = o.e;
+             const tri = o.tri;
+             const h = o.h;
+@@ -187,6 +240,7 @@ pub fn Ops(comptime Tri: type) type {
+         /// Python decode.draft: absorb the kept rows, then chain up to `count` drafts under mtp.Stop, the first kept.
+         pub fn draft(o: Self, d: *Draft, next: []const u32, rows: u64, position: u64, count: usize, sm: ?Sampling, confidence: f64, out: *Chain) !void {
+             out.n = 0;
++            try o.flushDeferred(d);
+             try o.absorb(d, next, rows, count > 0);
+             if (o.ahead) |a| a.flush();
+             var stop: mtp.Stop = .{ .c = confidence };
+@@ -283,6 +337,7 @@ pub fn Ops(comptime Tri: type) type {
+         pub fn draftMany(o: Self, ds: []const *Draft, nexts: []const []const u32, rows: []const u64, counts: []const usize, positions: []const u64, sms: []const ?Sampling, confidences: []const f64, outs: []const *Chain) !void {
+             const h = o.h;
+             const n_l = ds.len;
++            for (ds) |d| try o.flushDeferred(d);
+             for (ds, outs) |d, out| {
+                 out.n = 0;
+                 if (d.drafted > 0) {
+diff --git a/zig/src/families/flashnext/cuda_mtp_stage.zig b/zig/src/families/flashnext/cuda_mtp_stage.zig
+new file mode 100644
+index 000000000..fc4736ae3
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_mtp_stage.zig
+@@ -0,0 +1,44 @@
++//! Prompt rows for the MTP head, held on the engine stream until the draft cache needs them.
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++
++pub const wide = wt.wide;
++pub const row_bytes = wide * 2;
++pub const max_rows: usize = 65_536;
++
++pub const Buffer = struct {
++    gpa: std.mem.Allocator = std.heap.page_allocator,
++    storage: ?cuda.DeviceBuffer = null,
++    ids: []u32 = &.{},
++    cap: usize = 0,
++    n: usize = 0,
++    from: usize = 0,
++    owner: ?u64 = null,
++
++    pub fn deinit(b: *Buffer) void {
++        if (b.storage) |*s| s.free();
++        if (b.ids.len != 0) b.gpa.free(b.ids);
++        b.* = undefined;
++    }
++
++    pub fn discard(b: *Buffer, owner: u64) void {
++        if (b.owner == owner) {
++            b.owner = null;
++            b.n = 0;
++        }
++    }
++};
++
++/// Reserve at most 1.25 GiB. An unavailable reservation keeps the eager path available.
++pub fn reserve(gpa: std.mem.Allocator, d: *cuda.Driver) !Buffer {
++    var b: Buffer = .{ .gpa = gpa };
++    b.storage = cuda.DeviceBuffer.alloc(d, max_rows * row_bytes) catch return b;
++    b.ids = gpa.alloc(u32, max_rows) catch {
++        b.storage.?.free();
++        b.storage = null;
++        return b;
++    };
++    b.cap = max_rows;
++    return b;
++}
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index bf51635e9..6dfe6960e 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -136,6 +136,8 @@ pub const Engine = struct {
+     pockets: pocket.Pockets = .{},
+     /// During a round of taught and untaught streams: its rows' pocket scales (0 on an untaught row); 0: none.
+     taught_rows: u64 = 0,
++    /// MTP prompt rows queued until their draft cache is consumed.
++    mtp_deferred: @import("cuda_mtp_stage.zig").Buffer = .{},
+     /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
+     kv: kv_format.Kv = .bf16,
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
+@@ -150,6 +152,7 @@ pub const Engine = struct {
+         const e = try gpa.create(Engine);
+         errdefer gpa.destroy(e);
+         e.gpa = gpa;
++        e.mtp_deferred = .{ .gpa = gpa };
+         e.io = io;
+         e.driver = driver;
+         e.stream = stream;
+@@ -231,6 +234,7 @@ pub const Engine = struct {
+         e.pockets.deinit();
+         if (e.batch_s) |*bs| bs.free(e.gpa);
+         if (e.scores) |*b| b.free();
++        e.mtp_deferred.deinit();
+         e.batch_k.deinit();
+         e.ngram.deinit();
+         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
+@@ -419,7 +423,7 @@ pub const Engine = struct {
+             try p.chunk(ids[at..][0..n], seq.fed + at, if (last and hooks.logits != .none and hooks.host_logits) seq.logits else null);
+             at += n;
+         }
+-        if (hooks.logits == .none) try e.complete();
++        if (hooks.logits == .none and !(hooks.prompt and hooks.streams != 0)) try e.complete();
+         seq.fed += ids.len;
+     }
+     /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index c5bea6163..649a560f1 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -157,6 +157,8 @@ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Str
+ 
+ /// `seq` (and the head's cache, with `d`) becomes `snap`'s state; refused before any copy when it cannot hold it.
+ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const Snap) !void {
++    // A failed restore falls back to cold prefill, so no deferred head rows may survive it.
++    if (d) |h| h.reset();
+     if (snap.at > seq.cap) return error.SequenceTooShort;
+     if (!snap.heads.eql(seq.heads)) return error.SnapShape;
+     if (snap.kv != seq.kv) return error.KvFormat;
+@@ -168,7 +170,6 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
+     seq.history = snap.history;
+     seq.fed = snap.at;
+     if (d) |h| {
+-        h.reset();
+         h.len = snap.at;
+     }
+ }
+@@ -216,6 +217,31 @@ test "a state of the whole layer restores into no sequence of half the heads, an
+     }
+ }
+ 
++test "a refused restore clears deferred prompt-head ownership before cold prefill" {
++    var driver: cuda.Driver = undefined;
++    const stream: cuda.Stream = .{ .d = &driver, .handle = null };
++    var staged: @import("cuda_mtp_stage.zig").Buffer = .{ .gpa = std.testing.allocator, .owner = 0x1234, .n = 7 };
++    var draft: Draft = undefined;
++    draft.kc = .{ .d = &driver, .ptr = 0x1234, .len = 0, .borrowed = true };
++    draft.mtp_deferred = &staged;
++    draft.len = 7;
++    draft.drafted = 2;
++    draft.rows = 3;
++    draft.log_first = 4;
++    draft.pending = 5;
++    const kept: Snap = .{ .buf = .{ .d = &driver, .ptr = 0x100, .len = 1, .borrowed = true }, .at = 1, .history = .{ 0, 0 }, .head = false, .heads = .half };
++    var seq: prompt.Seq = .{ .heads = .full, .conv = &.{}, .state = &.{}, .kc = &.{}, .vc = &.{}, .ikc = &.{}, .pooled = &.{}, .tail = .{ .d = &driver, .ptr = 0, .len = 0 }, .history = .{ 0, 0 }, .fed = 0, .logits = &.{}, .cap = 8 };
++
++    try std.testing.expectError(error.SnapShape, restore(stream, &seq, &draft, &kept));
++    try std.testing.expectEqual(@as(?u64, null), staged.owner);
++    try std.testing.expectEqual(@as(usize, 0), staged.n);
++    try std.testing.expectEqual(@as(usize, 0), draft.len);
++    try std.testing.expectEqual(@as(usize, 0), draft.drafted);
++    try std.testing.expectEqual(@as(usize, 0), draft.rows);
++    try std.testing.expectEqual(@as(usize, 0), draft.log_first);
++    try std.testing.expectEqual(@as(usize, 0), draft.pending);
++}
++
+ test {
+     _ = @import("cuda_paging_snap_test.zig");
+ }

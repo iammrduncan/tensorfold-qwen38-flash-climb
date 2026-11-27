@@ -1,0 +1,214 @@
+From 0f19d9cf16bc28550d7e6fc433a3fb4ca1203f7b Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Thu, 12 Nov 2026 03:46:23 +0000
+Subject: [PATCH] thermite attempt a-f2ef0a22240d1e30
+
+Reuse Scratch.rinv across native HC2 down and up CTAs, precommit gather-cache pages and start its workers at reader load, and skip PLE host group sums/uploads when both projections are native. These changes remove repeated inverse-RMS reductions and chunk-0 page faults while preserving ordered FP32 math and the quantized/mixed fallbacks.
+---
+ zig/kernels/cuda/flashnext_hcf.cu                |  4 ++--
+ zig/src/families/flashnext/cuda_batch.zig        | 16 +++++++++++-----
+ zig/src/families/flashnext/cuda_batch_state.zig  |  9 +++++++--
+ zig/src/families/flashnext/cuda_ple.zig          | 13 +++++++++++--
+ zig/src/families/flashnext/cuda_ple_cached.zig   |  4 ++++
+ .../families/flashnext/cuda_ple_nvfp4_test.zig   |  5 +++++
+ zig/src/families/flashnext/cuda_tiles.zig        |  6 ++++--
+ 7 files changed, 44 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hcf.cu b/zig/kernels/cuda/flashnext_hcf.cu
+index 86d639449..77a6e62e9 100644
+--- a/zig/kernels/cuda/flashnext_hcf.cu
++++ b/zig/kernels/cuda/flashnext_hcf.cu
+@@ -293,7 +293,7 @@ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, c
+     const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
+ 
+     for (int i = tid; i < BM * SS; i += DN_THREADS)
+-        rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
++        rinv_s[(i / SS) * DN_SS + i % SS] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
+ 
+     const uint2* wp[3];
+     bool valid[3];
+@@ -640,7 +640,7 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
+               H + static_cast<size_t>(row) * (SS * D) + s * D + d0 + q * 8, m0 + r < M);
+     }
+     commit();
+-    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
++    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
+     wait<0>();
+     __syncthreads();
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index b22f2e2e0..a2249f7fb 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -241,9 +241,14 @@ pub fn Pass(comptime Tri: type) type {
+             const n = self.rows;
+             // the rows' n-gram embeddings (host gathers from the mapped table) are already uploaded by `stage`
+             _ = ids;
+-            _ = try self.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, n, 1);
+-            const vsk = try self.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, n, 4);
+-            try self.sumSlices(s.ple_part, s.ple_vals, true, n * dims, vsk);
++            if (lw.key.native != null and lw.val.native != null) {
++                _ = try self.lane(s.ple_emb, 0, lw.key, s.ple_keys, s.dummy, n, 1);
++                _ = try self.lane(s.ple_emb, 0, lw.val, s.ple_vals, s.dummy, n, 1);
++            } else {
++                _ = try self.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, n, 1);
++                const vsk = try self.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, n, 4);
++                try self.sumSlices(s.ple_part, s.ple_vals, true, n * dims, vsk);
++            }
+             try self.tri.pleGate(s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, eps, n, dims, streams);
+             if (self.lanes.len == 0) {
+                 try self.tri.pleConv(s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, dims, streams, 4, 3);
+@@ -627,7 +632,8 @@ pub fn Pass(comptime Tri: type) type {
+             if (!self.prepared and !self.staged) try s.ready();
+             const emb = s.hostEmb(n);
+             const xs = s.hostXs(n);
+-            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes };
++            const ple_native = self.m.layers[ple_layer].key.native != null and self.m.layers[ple_layer].val.native != null;
++            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes, .group_sums = !ple_native };
+             var thread: ?std.Thread = if (self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
+             defer if (thread) |th| th.join();
+             if (!self.staged) try self.stage(ids);
+@@ -646,7 +652,7 @@ pub fn Pass(comptime Tri: type) type {
+                     if (profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
+                     if (!self.staged) {
+                         try self.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
+-                        try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
++                        if (!ple_native) try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
+                         if (!self.prepared) try s.uploaded();
+                     }
+                     if (self.pending != null) try self.writeback(0, n);
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 5794fc557..9b48900f8 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -572,19 +572,24 @@ pub const Gather = struct {
+     io: std.Io,
+     /// A round's rows, each gathered after its own stream's history (empty: every row after `history`).
+     lanes: []const Lane = &.{},
++    group_sums: bool = true,
++
++    fn gatherRows(g: *Gather, history: []i64, tokens: []const u32, emb: []u16, xs: []f32) !void {
++        if (g.group_sums) try g.ngram.rows(history, tokens, emb, xs) else try g.ngram.rowsWithoutSums(history, tokens, emb);
++    }
+ 
+     pub fn main(g: *Gather) void {
+         const t0 = std.Io.Clock.awake.now(g.io).toNanoseconds();
+         defer g.ns = std.Io.Clock.awake.now(g.io).toNanoseconds() - t0;
+         if (g.lanes.len == 0) {
+-            g.ngram.rows(g.history, g.ids, g.emb, g.xs) catch |err| {
++            g.gatherRows(g.history, g.ids, g.emb, g.xs) catch |err| {
+                 g.failed = err;
+             };
+             return;
+         }
+         var row0: usize = 0;
+         for (g.lanes) |l| {
+-            g.ngram.rows(l.seq.history[0..], g.ids[row0..][0..l.rows], g.emb[row0 * dims ..][0 .. l.rows * dims], g.xs[row0 * (dims / 32) ..][0 .. l.rows * (dims / 32)]) catch |err| {
++            g.gatherRows(l.seq.history[0..], g.ids[row0..][0..l.rows], g.emb[row0 * dims ..][0 .. l.rows * dims], g.xs[row0 * (dims / 32) ..][0 .. l.rows * (dims / 32)]) catch |err| {
+                 g.failed = err;
+                 return;
+             };
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 0e08835f9..d54481d25 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -526,9 +526,18 @@ pub const Ngram = struct {
+ 
+     /// `embedding` for each token after `history` (moved past the chunk) into out and xs, read by up to 128 threads.
+     pub fn rows(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: []f32) !void {
++        return g.rowsImpl(history, tokens, out, xs);
++    }
++
++    /// Gathers embeddings without computing the 32-feature sums used only by quantized projections.
++    pub fn rowsWithoutSums(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16) !void {
++        return g.rowsImpl(history, tokens, out, null);
++    }
++
++    fn rowsImpl(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: ?[]f32) !void {
+         const heads = g.hash.heads;
+         const w = g.width();
+-        if (history.len != g.hash.n - 1 or out.len != tokens.len * w or xs.len != out.len / 32) return error.UnexpectedTensor;
++        if (history.len != g.hash.n - 1 or out.len != tokens.len * w or (if (xs) |s| s.len != out.len / 32 else false)) return error.UnexpectedTensor;
+         const items = tokens.len * heads;
+         const ids = try g.gpa.alloc(i64, items);
+         defer g.gpa.free(ids);
+@@ -556,7 +565,7 @@ pub const Ngram = struct {
+                     v.* = toBf16(f * g.scale);
+                 }
+             }
+-            sumGroups(row, xs[t * (w / 32) ..][0 .. w / 32]);
++            if (xs) |sums| sumGroups(row, sums[t * (w / 32) ..][0 .. w / 32]);
+         }
+         @memcpy(history, hist[0..history.len]);
+     }
+diff --git a/zig/src/families/flashnext/cuda_ple_cached.zig b/zig/src/families/flashnext/cuda_ple_cached.zig
+index d8047079b..0705888e7 100644
+--- a/zig/src/families/flashnext/cuda_ple_cached.zig
++++ b/zig/src/families/flashnext/cuda_ple_cached.zig
+@@ -93,6 +93,10 @@ pub const Reader = struct {
+             .shift = @intCast(@as(u32, 64) - std.math.log2_int(usize, slot_count)),
+             .want_workers = @min(n_workers, max_workers),
+         };
++        const pages: [*]volatile u8 = @ptrCast(mem.ptr);
++        var page: usize = 0;
++        while (page < mem.len) : (page += std.heap.page_size_min) pages[page] = 0;
++        _ = r.startWorkers();
+         return r;
+     }
+ 
+diff --git a/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig b/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig
+index 15b0d239a..3776388e0 100644
+--- a/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig
++++ b/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig
+@@ -122,11 +122,13 @@ test "PLE gather: NVFP4 pool and caller preserve every output byte at partition
+     for (&tokens, 0..) |*v, i| v.* = @intCast((i * 11 + 3) % 100);
+     var expected: [513 * 32]u16 = undefined;
+     var actual: [513 * 32]u16 = undefined;
++    var no_sums: [513 * 32]u16 = undefined;
+     var want_xs: [513]f32 = undefined;
+     var got_xs: [513]f32 = undefined;
+     for ([_]usize{ 0, 1, 3, 4, 5, 16, 17, 63, 64, 129, 513 }) |n| {
+         var want_history = [_]i64{99};
+         var got_history = want_history;
++        var no_sums_history = want_history;
+         {
+             const parked = g.pool;
+             g.pool = null;
+@@ -135,9 +137,12 @@ test "PLE gather: NVFP4 pool and caller preserve every output byte at partition
+         }
+         @memset(&actual, 0xdead);
+         try g.rows(&got_history, tokens[0..n], actual[0 .. n * 32], got_xs[0..n]);
++        try g.rowsWithoutSums(&no_sums_history, tokens[0..n], no_sums[0 .. n * 32]);
+         try std.testing.expectEqualSlices(u16, expected[0 .. n * 32], actual[0 .. n * 32]);
++        try std.testing.expectEqualSlices(u16, expected[0 .. n * 32], no_sums[0 .. n * 32]);
+         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_xs[0..n]), std.mem.sliceAsBytes(got_xs[0..n]));
+         try std.testing.expectEqualSlices(i64, &want_history, &got_history);
++        try std.testing.expectEqualSlices(i64, &want_history, &no_sums_history);
+         for (actual[n * 32 ..]) |v| try std.testing.expectEqual(@as(u16, 0xdead), v);
+     }
+ }
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 8fec31e71..db2867d52 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -138,8 +138,10 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
+     const nc = dims / 256;
+     const di = pickDown(n);
+     const bm_d = 16 * tk.hcn_down_mt[di];
++    const rinv = s.rinv + r0 * streams * 4;
++    try tri.hcRinv(pss, rinv, eps, n, dims, nc, streams);
+     var a: cuda.Args = .{};
+-    for ([_]u64{ h, pss, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
++    for ([_]u64{ h, rinv, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
+     const down_n: usize = @intCast(down.n);
+     const down_k: usize = @intCast(down.k);
+     for ([_]usize{ n, down_n, down_k, cuda.qmmf.splitK(down_n, down_k), dims, nc, streams }) |v| a.add(cint(v));
+@@ -149,7 +151,7 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
+     const ui = pickTile(&tk.hcn_up_mt, "TF_FLASHNEXT_HC2_UP", 3);
+     const bm_u = 16 * tk.hcn_up_mt[ui];
+     var b: cuda.Args = .{};
+-    for ([_]u64{ act, up.codes, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4 }) |v| b.add(v);
++    for ([_]u64{ act, up.codes, h, rinv, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4 }) |v| b.add(v);
+     for ([_]usize{ n, dims, nc }) |v| b.add(cint(v));
+     b.add(eps);
+     try cuda.launch.launch(k.tiles.hcn_up[ui], .{ .grid = .{ .x = @intCast(cdiv(n, bm_u) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(tk.hcn_up_mt[ui]) }, stream, &b);

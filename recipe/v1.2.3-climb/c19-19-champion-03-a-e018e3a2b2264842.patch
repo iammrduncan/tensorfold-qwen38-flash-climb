@@ -1,0 +1,77 @@
+From 772410a27c2a1354816d718e0bfec48d9a126665 Mon Sep 17 00:00:00 2001
+From: shadowcodex <1348053+shadowcodex@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:55:04 +0000
+Subject: [PATCH] thermite champion 3 of flash-next-v123-prefill-c19-1: attempt
+ a-e018e3a2b2264842
+
+The judge measured prefill +1.27% against champion 2.
+The attempt's hypothesis, as its worker wrote it: Default the prompt K32 expert tile to down-only mode and raise its RTMAX to 4, selecting only tf_nvfp4_tile_down_f32 while preserving the up .runFact path; this isolates the previously beneficial down half, processes more rows per CTA without changing each row's accumulation order or shared-memory request, and avoids the previously costly up half.
+
+The run recorded it as commit 499d38d83ad89a47054b251e3719ee9ae17546e9 (tree 8e6f9d944af87e116ed7cc762cb0467676cb17f8).
+---
+ zig/kernels/cuda/nvfp4_experts_tile.cu | 2 +-
+ zig/src/cuda/experts_tile.zig          | 8 +++++---
+ zig/src/cuda/experts_tile_test.zig     | 7 ++++---
+ 3 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/nvfp4_experts_tile.cu b/zig/kernels/cuda/nvfp4_experts_tile.cu
+index 52b9913fa..b27286897 100644
+--- a/zig/kernels/cuda/nvfp4_experts_tile.cu
++++ b/zig/kernels/cuda/nvfp4_experts_tile.cu
+@@ -203,4 +203,4 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
+                                                     out, N, limit, skip);                                        \
+   }
+ TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 4, 4)
+-TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3)
++TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 4, 3)
+diff --git a/zig/src/cuda/experts_tile.zig b/zig/src/cuda/experts_tile.zig
+index 819135776..ace1a2b54 100644
+--- a/zig/src/cuda/experts_tile.zig
++++ b/zig/src/cuda/experts_tile.zig
+@@ -7,12 +7,13 @@ const Stream = @import("stream.zig").Stream;
+ const launch = @import("launch.zig");
+ const experts = @import("experts.zig");
+ const grouped = @import("grouped.zig");
+-pub const Mode = enum { off, up, both };
++pub const Mode = enum { off, up, both, down };
+ pub fn mode(value: ?[]const u8) !Mode {
+-    const v = value orelse return .off;
++    const v = value orelse return .down;
+     if (std.mem.eql(u8, v, "0")) return .off;
+     if (std.mem.eql(u8, v, "1")) return .up;
+     if (std.mem.eql(u8, v, "2")) return .both;
++    if (std.mem.eql(u8, v, "3")) return .down;
+     return error.BadPromptExpertTile;
+ }
+ pub const Tile = struct {
+@@ -39,7 +40,8 @@ pub const Tile = struct {
+         t.mod.unload();
+     }
+     pub fn takes(t: *const Tile, epi: experts.Epi) bool {
+-        return t.selection != .off and (epi == .up or (epi == .down_f32 and t.selection == .both));
++        return (epi == .up and (t.selection == .up or t.selection == .both)) or
++            (epi == .down_f32 and (t.selection == .down or t.selection == .both));
+     }
+     pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
+         if (!t.takes(epi) or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;
+diff --git a/zig/src/cuda/experts_tile_test.zig b/zig/src/cuda/experts_tile_test.zig
+index dd320504c..ecf5d337e 100644
+--- a/zig/src/cuda/experts_tile_test.zig
++++ b/zig/src/cuda/experts_tile_test.zig
+@@ -25,12 +25,13 @@ const Mock = struct {
+         return if (failed) abi.error_not_ready else 0;
+     }
+ };
+-test "K32 expert tile: explicit opt-in modes and invalid settings" {
+-    try t.expectEqual(tile.Mode.off, try tile.mode(null));
++test "K32 expert tile: explicit modes and down-only default" {
++    try t.expectEqual(tile.Mode.down, try tile.mode(null));
+     try t.expectEqual(tile.Mode.off, try tile.mode("0"));
+     try t.expectEqual(tile.Mode.up, try tile.mode("1"));
+     try t.expectEqual(tile.Mode.both, try tile.mode("2"));
+-    for ([_][]const u8{ "", "true", "3", "2,0,1" }) |v| try t.expectError(error.BadPromptExpertTile, tile.mode(v));
++    try t.expectEqual(tile.Mode.down, try tile.mode("3"));
++    for ([_][]const u8{ "", "true", "2,0,1" }) |v| try t.expectError(error.BadPromptExpertTile, tile.mode(v));
+ }
+ test "K32 expert tile: actual launch preserves every pointer, scalar and ragged block" {
+     var d: Driver = undefined;

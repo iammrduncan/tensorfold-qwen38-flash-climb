@@ -1,0 +1,70 @@
+From 4a72b19a1a4a8bee7173686d421ae768fe04d2ef Mon Sep 17 00:00:00 2001
+From: shadowcodex <1348053+shadowcodex@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:55:04 +0000
+Subject: [PATCH] thermite champion 9 of flash-next-v123-prefill-c19-1: attempt
+ a-16939efc2d0e4d2e
+
+The judge measured prefill +1.29% against champion 8.
+The attempt's hypothesis, as its worker wrote it: Stack the FACT gi-roll loop and SK==1 direct reducer with the per-warp cp16 weight-slab copy to reduce prompt-tile instruction overhead while keeping the computed values and ordering unchanged.
+
+The run recorded it as commit 368adc7cbd5d6d49c0c04b07a145dfcedb5af0e7 (tree bba6e06e6cc915f566f31026d9cf2ddcce007fbf).
+---
+ zig/kernels/cuda/flashnext_hc.cu  | 15 ++++++++++-----
+ zig/kernels/cuda/nvfp4_experts.cu |  9 +++++----
+ 2 files changed, 15 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index c5ae440e2..106c32c11 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -318,13 +318,18 @@ extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act(const float*
+     __shared__ float a_s[1024];
+     const int r = blockIdx.x, i = threadIdx.x;
+     if (i < LOW + (HAS_INJ ? S : 0)) {
+-        float part[32];
++        float v;
++        if (SK == 1) {
++            v = PART[static_cast<long long>(r) * NDN + i];
++        } else {
++            float part[32];
+ #pragma unroll
+-        for (int s = 0; s < 32; ++s) part[s] = s < SK ? PART[(static_cast<long long>(s) * M + r) * NDN + i] : 0.0f;
+-        float v = part[0];
++            for (int s = 0; s < 32; ++s) part[s] = s < SK ? PART[(static_cast<long long>(s) * M + r) * NDN + i] : 0.0f;
++            v = part[0];
+ #pragma unroll
+-        for (int s = 1; s < 32; ++s)
+-            if (s < SK) v = __fadd_rn(v, part[s]);
++            for (int s = 1; s < 32; ++s)
++                if (s < SK) v = __fadd_rn(v, part[s]);
++        }
+         v = rbf(__fdiv_rn(rbf(v), static_cast<float>(S)));
+         if (i < LOW) {
+             const float a = bsilu(v);
+diff --git a/zig/kernels/cuda/nvfp4_experts.cu b/zig/kernels/cuda/nvfp4_experts.cu
+index 27a7cfaba..e553c2e26 100644
+--- a/zig/kernels/cuda/nvfp4_experts.cu
++++ b/zig/kernels/cuda/nvfp4_experts.cu
+@@ -351,9 +351,10 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
+     for (int i = 0; i < P::XPT; ++i)
+       if (xsrc[i] && ((tid + i * P::THREADS) % P::XC) < ng * 4) cp16(xs + xdst[i], xsrc[i] + (size_t)g0 * 32);
+     uint4* ws = xs + P::XU;
+-    for (int q = tid; q < cbs * P::SG * P::WB; q += P::THREADS) {
+-      const int j = q / (P::SG * P::WB), o = q - j * P::SG * P::WB;
+-      if (o < ng * P::WB) cp16(ws + q, wsrc + ((size_t)j * KG + g0) * P::WB + o);
++    if (wn < cbs) {
++      const int slab = wn * P::SG * P::WB;
++      for (int o = lane; o < ng * P::WB; o += 32)
++        cp16(ws + slab + o, wsrc + ((size_t)wn * KG + g0) * P::WB + o);
+     }
+   };
+   constexpr int TA = NT > 0 ? NT : 1;  // array extent
+@@ -381,7 +382,7 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
+     cp_commit();
+     if (!active) continue;
+     const uint4* xs = sm + (k % STAGES) * P::SU;
+-#pragma unroll
++#pragma unroll 1
+     for (int gi = 0; gi < P::SG; ++gi) {
+       if (k * P::SG + gi >= KG) break;
+       const uint4* ws = xs + P::XU + (wn * P::SG + gi) * P::WB;

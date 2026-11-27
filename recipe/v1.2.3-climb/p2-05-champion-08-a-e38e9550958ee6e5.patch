@@ -1,0 +1,180 @@
+From 5b6fa9d26ae0862f240f4567aac67fdca7c83768 Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Mon, 9 Nov 2026 08:43:15 +0000
+Subject: [PATCH] thermite attempt a-e38e9550958ee6e5
+
+Carry the missing MTP head-cache part of recipe patch 0005 into v1.2.3: use bf16 when the request-sized head cache fits the existing fp8 stream charge, honor TF_FLASHNEXT_HEAD_KV=fp8, and track the independent format in snapshots. Keep the fp8 attention register-prefetch path already present. This may improve draft-head decode throughput while leaving target-model outputs unchanged.
+---
+ zig/src/families/flashnext/cuda_lanes.zig     |  4 +-
+ .../families/flashnext/cuda_lanes_snap.zig    |  3 +-
+ zig/src/families/flashnext/cuda_mtp.zig       |  2 +
+ zig/src/families/flashnext/cuda_mtp_draft.zig | 10 +++++
+ zig/src/families/flashnext/cuda_snap.zig      | 40 +++++++++++++++----
+ 5 files changed, 49 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index f17086195..c9317fcda 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -329,8 +329,8 @@ pub fn Namespace(comptime Tri: type) type {
+                 }
+                 if (drafting and from != .pool and l.part_seq != null) {
+                     l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
+-                    l.draft = try mtp.Draft.initPartsFor(self.engine.kv, self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?);
+-                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initFor(self.engine.kv, self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
++                    l.draft = try mtp.Draft.initPartsFor(mtp.headFormat(self.engine.kv, cap, @min(self.context + mtp.max_rows, prompt.max_tokens), self.head.?.ids.len, self.engine.chunk, self.engine.heads), self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?);
++                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initFor(mtp.headFormat(self.engine.kv, cap, @min(self.context + mtp.max_rows, prompt.max_tokens), self.head.?.ids.len, self.engine.chunk, self.engine.heads), self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+                 if (s.images.len != 0) {
+                     const v = self.vision orelse return error.VisionNotEnabled;
+                     l.seq.media = try v.state(ids, s.images);
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 3ddfcdd9f..d4da7c7a0 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -9,7 +9,8 @@ pub fn Snaps(comptime Cuda: type) type {
+         }
+ 
+         pub fn bytes(ptr: *anyopaque, at: u32) u64 {
+-            return snap.bytesFor(of(ptr).engine.kv, at, of(ptr).head != null, of(ptr).engine.heads);
++            const self = of(ptr);
++            return snap.bytesWith(self.engine.kv, if (self.head != null) .bf16 else null, at, self.engine.heads);
+         }
+ 
+         /// The owner stream's state, its prompt pass standing at `at` (a drafting stream's with the head's rows).
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 8179a0f66..3caf3607a 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -330,6 +330,8 @@ pub fn headBytes(fp8: bool) usize {
+     return experts + attn + draft + 2 * dims * dims / 2 * 5 / 4;
+ }
+ 
++pub const headFormat = @import("cuda_mtp_draft.zig").headFormat;
++
+ pub const Pick = @import("cuda_mtp_draft.zig").Pick;
+ pub const Chain = @import("cuda_mtp_draft.zig").Chain;
+ pub const Draft = @import("cuda_mtp_draft.zig").Draft;
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 4fb6d4189..5a070f3aa 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -28,6 +28,16 @@ pub const best_bytes: usize = max_rows * 16 + max_rows * @import("cuda_mtp_draw.
+ const sizes = @import("cuda_seq_bytes.zig");
+ const Heads = @import("cuda_heads.zig").Heads;
+ 
++/// Choose a draft-head cache format without exceeding the full-window stream charge.
++/// TF_FLASHNEXT_HEAD_KV=fp8 forces the head to use the main cache format.
++pub fn headFormat(main: kv_format.Kv, cap: usize, window: usize, draft_n: usize, rows: usize, h: Heads) kv_format.Kv {
++    if (main == .bf16) return .bf16;
++    if (std.c.getenv("TF_FLASHNEXT_HEAD_KV")) |v| if (std.mem.eql(u8, std.mem.span(v), "fp8")) return main;
++    const used = prompt.seqBytesFor(main, cap, h) + Draft.bytesFor(.bf16, cap, draft_n, rows, h);
++    const charged = prompt.seqBytesFor(main, window, h) + Draft.bytesFor(main, window, draft_n, rows, h);
++    return if (used <= charged) .bf16 else main;
++}
++
+ /// One draft and its temperature-1 probability under the head.
+ pub const Pick = struct { token: u32, prob: f64 };
+ 
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index 5f1c3359e..c5bea6163 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -36,6 +36,12 @@ pub fn bytesFor(format: Kv, at: usize, head: bool, h: Heads) usize {
+     return own + if (head) attnBytes(format, at, head_heads) else 0;
+ }
+ 
++/// bytesFor with the head's cache (when `head_format` is not null) in its own format.
++pub fn bytesWith(format: Kv, head_format: ?Kv, at: usize, h: Heads) usize {
++    const own = wt.linear_n * (sizes.convBytes(h) + sizes.stateBytes(h)) + wt.attn_n * attnBytes(format, at, h) + tail_bytes;
++    return own + if (head_format) |f| attnBytes(f, at, head_heads) else 0;
++}
++
+ /// One kept state; `head`: it holds the MTP head's cache over the same rows, which a drafting stream needs.
+ pub const Snap = struct {
+     rank_id: u64 = 0,
+@@ -47,6 +53,8 @@ pub const Snap = struct {
+     heads: Heads = .full,
+     /// The format of the attention rows it holds (the engine's --kv-cache).
+     kv: Kv = .bf16,
++    /// The format of the head's rows when it holds them.
++    head_kv: Kv = .bf16,
+ };
+ 
+ const Way = enum { save, restore };
+@@ -64,13 +72,18 @@ pub fn order(at: usize, head: bool, h: Heads) Order {
+ 
+ /// order with the attention rows (and the head's) in format `format`.
+ pub fn orderFor(format: Kv, at: usize, head: bool, h: Heads) Order {
++    return orderWith(format, if (head) format else null, at, h);
++}
++
++/// order with an independently formatted head cache.
++pub fn orderWith(format: Kv, head_format: ?Kv, at: usize, h: Heads) Order {
+     var o: [11]Piece = undefined;
+     o[0] = .{ .layers = wt.linear_n, .n = sizes.convBytes(h) };
+     o[1] = .{ .layers = wt.linear_n, .n = sizes.stateBytes(h) };
+     o[2..6].* = attnOrder(format, wt.attn_n, at, h);
+     o[6] = .{ .layers = 1, .n = tail_bytes };
+-    if (head) o[7..11].* = attnOrder(format, 1, at, head_heads);
+-    return .{ .p = o, .len = if (head) 11 else 7 };
++    if (head_format) |f| o[7..11].* = attnOrder(f, 1, at, head_heads);
++    return .{ .p = o, .len = if (head_format != null) 11 else 7 };
+ }
+ 
+ /// An attention cache's pieces for `at` rows: complete pooled blocks only (the rest pool again as later rows land).
+@@ -89,8 +102,8 @@ fn attnOrder(format: Kv, layers: usize, at: usize, h: Heads) [4]Piece {
+ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way) !void {
+     const dr = stream.d;
+     var off: u64 = 0;
+-    if (d) |h| if (h.kv != seq.kv) return error.KvFormat;
+-    const o = orderFor(seq.kv, at, d != null, seq.heads);
++    const head_kv: ?Kv = if (d) |head| head.kv else null;
++    const o = orderWith(seq.kv, head_kv, at, seq.heads);
+     var bufs: [11][]cuda.DeviceBuffer = undefined;
+     bufs[0..7].* = .{ seq.conv, seq.state, seq.kc, seq.vc, seq.ikc, seq.pooled, (&seq.tail)[0..1] };
+     if (d) |h| bufs[7..11].* = .{ (&h.kc)[0..1], (&h.vc)[0..1], (&h.ikc)[0..1], (&h.pooled)[0..1] };
+@@ -124,17 +137,17 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
+             off += p.n;
+         }
+     }
+-    std.debug.assert(off == bytesFor(seq.kv, at, d != null, seq.heads));
++    std.debug.assert(off == bytesWith(seq.kv, head_kv, at, seq.heads));
+ }
+ 
+ /// A copy of `seq` (and of the head's cache, with `d`) as it stands after `seq.fed` tokens.
+ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft) !*Snap {
+     const at = seq.fed;
+     if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
+-    if (d) |h| if (h.kv != seq.kv) return error.KvFormat;
++    const head_kv: Kv = if (d) |h| h.kv else .bf16;
+     const snap = try gpa.create(Snap);
+     errdefer gpa.destroy(snap);
+-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesFor(seq.kv, at, d != null, seq.heads)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv };
++    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesWith(seq.kv, if (d != null) head_kv else null, at, seq.heads)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv, .head_kv = head_kv };
+     errdefer snap.buf.free();
+     errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
+     try move(stream, seq, d, snap.buf.ptr, at, .save);
+@@ -148,6 +161,7 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
+     if (!snap.heads.eql(seq.heads)) return error.SnapShape;
+     if (snap.kv != seq.kv) return error.KvFormat;
+     if (d) |h| if (!snap.head or snap.at > h.cap) return error.NoHeadState;
++    if (d) |h| if (h.kv != snap.head_kv) return error.NoHeadState;
+     // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer
+     try move(stream, seq, d, snap.buf.ptr, snap.at, .restore);
+     try stream.synchronize();
+@@ -233,3 +247,15 @@ test "a piece list moves exactly a state's bytes in either format, at either hea
+         }
+     };
+ }
++
++test "a state can keep an independent bf16 head cache alongside fp8 model caches" {
++    for ([_]usize{ 0, 1, 4, 513, 262144 }) |at| {
++        try std.testing.expectEqual(bytesFor(.fp8, at, true, .full), bytesWith(.fp8, .fp8, at, .full));
++        try std.testing.expectEqual(bytesFor(.fp8, at, false, .full), bytesWith(.fp8, null, at, .full));
++        try std.testing.expectEqual(at * (2048 - 1056), bytesWith(.fp8, .bf16, at, .full) - bytesWith(.fp8, .fp8, at, .full));
++        const o = orderWith(.fp8, .bf16, at, .full);
++        var total: usize = 0;
++        for (o.p[0..o.len]) |p| total += p.layers * p.n;
++        try std.testing.expectEqual(bytesWith(.fp8, .bf16, at, .full), total);
++    }
++}

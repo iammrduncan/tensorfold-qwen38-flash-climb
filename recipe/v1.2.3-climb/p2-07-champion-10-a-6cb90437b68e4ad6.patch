@@ -1,0 +1,130 @@
+From 5e20df36b1e48f279fa0319e708ec8fa43852efe Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Mon, 9 Nov 2026 21:56:54 +0000
+Subject: [PATCH] thermite attempt a-6cb90437b68e4ad6
+
+Rebase the exact 64x128 MXFP8 QMMF tile onto seq 9 and dispatch it only for sk=1, K=2560, N=16480 or 13952 at 512+ rows. Eight N warps process twice the columns per CTA while preserving the existing MXFP8 dot and output arithmetic, reducing activation-tile traffic on long prefill passes.
+---
+ zig/kernels/cuda/qmmf.cu | 16 +++++++++++++---
+ zig/src/cuda/qmmf.zig    | 24 ++++++++++++++++++++----
+ 2 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 43a5d6d19..c408a7388 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -54,7 +54,7 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
+         float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+         int group) {
+     using T = Tile<MODE, BM, BN, WM, WN, STAGES>;
+-    static_assert(BN == 64 || BN == 32, "a block reads one 64-column tile of words and scales, or its half");
++    static_assert(BN == 128 || BN == 64 || BN == 32, "a block reads one or two 64-column tiles of words and scales");
+     extern __shared__ __align__(128) unsigned char buf[];
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const int wm = warp / WN, wn = warp % WN;
+@@ -90,8 +90,16 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
+         }
+         if constexpr (T::S > 0) {
+             unsigned char* ps = pw + T::W;
+-            for (int c = tid; c < T::S / 16; c += T::THREADS)
+-                cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * T::S + c * 16);
++            if constexpr (BN == 128) {
++                constexpr int SCALE_TILE_BYTES = 64 * 2;
++                for (int c = tid; c < T::S / 16; c += T::THREADS) {
++                    const int t = c / (SCALE_TILE_BYTES / 16), off = c % (SCALE_TILE_BYTES / 16);
++                    cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64 + t) * KG + g) * SCALE_TILE_BYTES + off * 16);
++                }
++            } else {
++                for (int c = tid; c < T::S / 16; c += T::THREADS)
++                    cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * T::S + c * 16);
++            }
+         }
+         }
+     };
+@@ -307,6 +315,7 @@ template __global__ void qmmf_kernel<MXFP8, 32, 64, 1, 4, 4, false, true, false>
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<MXFP8, 64, 128, 1, 8, 3, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ 
+ // The instances the Zig launchers load by name (the Python host instantiates these through its launch switch).
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+@@ -363,6 +372,7 @@ template __global__ void qmmf_kernel<MXFP8, 16, 64, 1, 4, 4, true, true, false>(
+ template __global__ void qmmf_kernel<MXFP8, 32, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 32, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<MXFP8, 64, 128, 1, 8, 3, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 4132de5d7..2466439ea 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -107,6 +107,14 @@ fn halfSymbol(comptime mode: Mode, comptime cluster: bool, comptime wide: bool)
+     return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(wide), @intFromBool(cluster) });
+ }
+ 
++/// The 64x128 MXFP8 prompt tile, with one warp row and eight warp columns.
++fn wideSymbol(comptime f32_out: bool) [:0]const u8 {
++    const name = "_ZN7tf_qmmf11qmmf_kernelILi2ELi64ELi128ELi1ELi8ELi3ELb{d}ELb0ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
++    return std.fmt.comptimePrint(name, .{@intFromBool(f32_out)});
++}
++
++const wide_shared: u32 = 49920;
++
+ /// Dynamic shared bytes of the half tile: a stage holds half the weights (and scales) of the 64-column tile's.
+ pub fn halfShared(mode: Mode) u32 {
+     const w: u32 = if (mode == .bf16) 32 * group * 2 else 32 * group;
+@@ -159,6 +167,7 @@ pub const Lane = struct {
+     f32_fns: [modes.len][7]Function,
+     reduce: [2]Function, // by Out
+     half: [2][2][2]Function, // by halfModeIndex, Out, then plain / cluster
++    wide: [2]Function = undefined, // MXFP8 64x128 prompt tile, by Out
+     half_below: usize = half_below_default,
+     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
+ 
+@@ -172,6 +181,7 @@ pub const Lane = struct {
+             .f32_fns = undefined,
+             .reduce = undefined,
+             .half = undefined,
++            .wide = undefined,
+             .clusters = capability_major >= 9,
+         };
+         inline for (modes, 0..) |mode, mi| {
+@@ -184,6 +194,10 @@ pub const Lane = struct {
+             try f.allowDynamicShared(halfShared(mode));
+             l.half[mi][oi][ci] = f;
+         };
++        inline for (.{ false, true }, 0..) |f32_out, oi| {
++            l.wide[oi] = try mod.function(wideSymbol(f32_out));
++            try l.wide[oi].allowDynamicShared(wide_shared);
++        }
+         l.half_below = halfBelow();
+         return l;
+     }
+@@ -217,8 +231,10 @@ pub const Lane = struct {
+         const rows_t = (m + p.bm - 1) / p.bm;
+         const hm = halfModeIndex(w.mode);
+         const half = hm != null and p.bm == 16 and !p.fused and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
+-        const f = if (half) l.half[hm.?][@backingInt(out)][@intFromBool(p.cluster)] else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
++        const wide = w.mode == .mxfp8 and p.sk == 1 and w.k == 2560 and m >= 512 and (w.n == 16480 or w.n == 13952);
++        const f = if (wide) l.wide[@backingInt(out)] else if (half) l.half[hm.?][@backingInt(out)][@intFromBool(p.cluster)] else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
+         const cols: usize = if (half) 32 else bn;
++        const tile_cols: usize = if (wide) 128 else cols;
+         const band = @max(1, @min(rows_t, (12 << 20) / (@as(usize, p.bm) * w.k * 2)));
+         var args: launch_.Args = .{};
+         args.add(x);
+@@ -235,9 +251,9 @@ pub const Lane = struct {
+         args.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
+         args.add(@as(i32, @intCast(band)));
+         try launch_.launch(f, .{
+-            .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (p.fused) 1 else p.sk },
+-            .block = .{ .x = threads, .y = 1, .z = 1 },
+-            .shared = if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
++            .grid = .{ .x = @intCast(rows_t * ((w.n + tile_cols - 1) / tile_cols)), .y = 1, .z = if (p.fused) 1 else p.sk },
++            .block = .{ .x = if (wide) 256 else threads, .y = 1, .z = 1 },
++            .shared = if (wide) wide_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
+             .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
+         }, s, &args);
+         if (p.reduce) {

@@ -1,0 +1,267 @@
+From 6f4d6c9d80fe6de942b6b737a87fc897a31326ca Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Tue, 10 Nov 2026 04:01:40 +0000
+Subject: [PATCH] thermite attempt a-277be7b64d39a624
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Ported patch 0016’s lane-batched DeltaNet shared-round path using v1.2.3’s packed late-row log/control layout, reducing per-lane launches to three while preserving row arithmetic; added side-stream priority and poison controls.
+---
+ zig/kernels/cuda/flashnext_batch.cu           | 64 +++++++++++++++++++
+ zig/src/families/flashnext/cuda_batch.zig     | 55 ++++++++++++++++
+ .../families/flashnext/cuda_batch_kernels.zig |  6 ++
+ .../families/flashnext/cuda_batch_side.zig    | 19 +++++-
+ zig/src/families/flashnext/cuda_gdn.zig       |  8 +++
+ zig/src/families/flashnext/cuda_knobs.zig     |  6 ++
+ 6 files changed, 157 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 2acf58536..d036bb26b 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -127,6 +127,70 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
+     gdn_front<16, 48, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+ }
+ 
++// Lane-batched shared verification, using v1.2.3's packed late-row log.
++namespace fn_gdn_lanes {
++constexpr int MAX_LANES = 8;
++constexpr int LOG_ROWS = 48;
++struct Lane {
++    const __nv_bfloat16* proj;
++    __nv_bfloat16* conv;
++    __nv_bfloat16* proj_save;
++    __nv_bfloat16* hist_save;
++    float* qn;
++    float* log;
++    const unsigned* ctl;
++    float* state_in;
++    float* state_out;
++    float* ys;
++    int rows;
++};
++struct Lanes { Lane lane[MAX_LANES]; int count; int max_rows; };
++}
++
++static __device__ __forceinline__ void gdn_rows_late(const float*, const float*, const unsigned*, int, int,
++                                                      float*, float*, int, float*);
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_lanes(
++        const __grid_constant__ fn_gdn_lanes::Lanes L, const __nv_bfloat16* __restrict__ cw,
++        const float* __restrict__ a_log, const float* __restrict__ dt_bias) {
++    using namespace fn_gdn;
++    const auto& l = L.lane[blockIdx.z];
++    if (blockIdx.x >= l.rows) return;
++    constexpr int PW = G<16, 48>::PW;
++    if (l.proj_save != nullptr) {
++        const unsigned total = (unsigned)l.rows * (PW / 2);
++        const unsigned per = (total + (unsigned)l.rows * gridDim.y - 1) / ((unsigned)l.rows * gridDim.y);
++        const unsigned b = blockIdx.x * gridDim.y + blockIdx.y;
++        const unsigned lo = b * per, hi = min(lo + per, total);
++        const unsigned* src = reinterpret_cast<const unsigned*>(l.proj);
++        unsigned* dst = reinterpret_cast<unsigned*>(l.proj_save);
++        for (unsigned i = lo + threadIdx.x; i < hi; i += blockDim.x) dst[i] = src[i];
++    }
++    float* vl = l.log + (size_t)fn_gdn_lanes::LOG_ROWS * NK * DK;
++    gdn_front<NK, NV, true>(l.proj, l.conv, cw, a_log, dt_bias, l.qn, l.log, vl,
++                            vl + (size_t)fn_gdn_lanes::LOG_ROWS * NV * DV, l.ctl, fn_gdn_lanes::LOG_ROWS);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late_lanes(const __grid_constant__ fn_gdn_lanes::Lanes L) {
++    const auto& l = L.lane[blockIdx.z];
++    gdn_rows_late(l.qn, l.log, l.ctl, fn_gdn_lanes::LOG_ROWS, 12, l.state_in, l.state_out, l.rows, l.ys);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_shift_window_lanes(const __grid_constant__ fn_gdn_lanes::Lanes L, int taps, int c) {
++    using namespace fn_gdn;
++    const auto& l = L.lane[blockIdx.y];
++    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
++    if (ch >= c) return;
++    __nv_bfloat16 next[16];
++    for (int j = 0; j < taps; ++j) {
++        const int src = j + l.rows;
++        next[j] = src < taps ? l.conv[(long long)src * c + ch] : l.proj[(long long)(src - taps) * G<16,48>::PW + ch];
++    }
++    if (l.hist_save != nullptr)
++        for (int j = 0; j < taps; ++j) l.hist_save[(long long)j * c + ch] = l.conv[(long long)j * c + ch];
++    for (int j = 0; j < taps; ++j) l.conv[(long long)j * c + ch] = next[j];
++}
++
+ // fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index a112d5ba9..f52f4d089 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -286,6 +286,8 @@ pub fn Pass(comptime Tri: type) type {
+             } else if (self.lanes.len == 0) {
+                 try self.gdnFront(g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                 try self.gdnChain(g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
++            } else if (try self.gdnLanesBatched(lw, layer, li, h, pw, cd)) {
++                // each late-logged lane's front, chain and window shift run in one launch for the shared round
+             } else {
+                 // shared rounds: each lane's rows kept, fronted and chained on its own conv window and state
+                 var row0: usize = 0;
+@@ -314,6 +316,59 @@ pub fn Pass(comptime Tri: type) type {
+             self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
+         }
+ 
++        /// Batch shared-round lanes when every lane has the late-row state needed by the fused front and chain kernels.
++        fn gdnLanesBatched(self: *Self, lw: *const Layer, layer: usize, li: usize, h: Heads, pw: usize, cd: usize) !bool {
++            if (!knobs.gdnLanes() or !h.eql(.full) or self.lanes.len > gdn.lanes_max) return false;
++            for (self.lanes) |l| {
++                const kp = l.keep orelse return false;
++                const lk = kp.layers[layer];
++                if (lk.log == 0 or lk.log_ctl == 0 or lk.proj == 0 or lk.hist == 0 or lk.proj % 4 != 0) return false;
++            }
++            const s = self.s;
++            var tab: gdn.Lanes = std.mem.zeroes(gdn.Lanes);
++            var row0: usize = 0;
++            var max_rows: usize = 0;
++            for (self.lanes, 0..) |l, i| {
++                const lk = l.keep.?.layers[layer];
++                const st = l.seq.state[li].ptr;
++                const qoff = row0 * h.nk * gdn.dk * 4;
++                const yoff = row0 * h.valueDim() * 4;
++                tab.lane[i] = .{
++                    .proj = s.proj + row0 * pw * 2,
++                    .conv = l.seq.conv[li].ptr,
++                    .proj_save = lk.proj,
++                    .hist_save = lk.hist,
++                    .qn = s.gq + qoff,
++                    .log = lk.log,
++                    .ctl = lk.log_ctl,
++                    .state_in = st,
++                    .state_out = if (lk.state_out != 0) lk.state_out else st,
++                    .ys = s.ys + yoff,
++                    .rows = @intCast(l.rows),
++                };
++                row0 += l.rows;
++                max_rows = @max(max_rows, l.rows);
++            }
++            tab.count = @intCast(self.lanes.len);
++            tab.max_rows = @intCast(max_rows);
++            const z: u32 = @intCast(self.lanes.len);
++            var f: cuda.Args = .{};
++            f.add(tab);
++            f.add(lw.cw.ptr);
++            f.add(lw.a_log.ptr);
++            f.add(lw.dt.ptr);
++            try cuda.launch.launch(self.k.front_lanes, .{ .grid = .{ .x = @intCast(max_rows), .y = h.nk + h.nv, .z = z }, .block = .{ .x = 256 } }, self.stream, &f);
++            var a: cuda.Args = .{};
++            a.add(tab);
++            try cuda.launch.launch(self.k.chain_lanes, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16, .z = z }, .block = .{ .x = 128 } }, self.stream, &a);
++            var sh: cuda.Args = .{};
++            sh.add(tab);
++            sh.add(cint(gdn.taps - 1));
++            sh.add(cint(cd));
++            try cuda.launch.launch(self.k.shift_lanes, .{ .grid = .{ .x = @intCast(cdiv(cd, 256)), .y = z }, .block = .{ .x = 256 } }, self.stream, &sh);
++            return true;
++        }
++
+         /// fn_gdn_front over `rows` projection rows after the conv window `conv`.
+         fn gdnFront(self: *Self, g: *const Gdn, lw: *const Layer, proj: u64, conv: u64, rows: usize, gq: u64, gk: u64, gv: u64, ggb: u64) !void {
+             var f: cuda.Args = .{};
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index d781d723b..a26819cfe 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -59,6 +59,9 @@ pub const Kernels = struct {
+     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
+     front_log: cuda.Function,
+     chain_late: cuda.Function,
++    front_lanes: cuda.Function,
++    chain_lanes: cuda.Function,
++    shift_lanes: cuda.Function,
+     /// A rolled-back lane's conv windows and n-gram tail in one launch (pending rows).
+     late_roll: cuda.Function,
+     sum: cuda.Function,
+@@ -115,6 +118,9 @@ pub const Kernels = struct {
+         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
+         k.front_log = try k.batch.function("fn_gdn_front_log");
+         k.chain_late = try k.batch.function("fn_gdn_rows_late");
++        k.front_lanes = try k.batch.function("fn_gdn_front_lanes");
++        k.chain_lanes = try k.batch.function("fn_gdn_rows_late_lanes");
++        k.shift_lanes = try k.batch.function("fn_shift_window_lanes");
+         k.late_roll = try k.batch.function("fn_late_roll");
+         return k;
+     }
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 382043d9e..5fff1b0f5 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -8,6 +8,16 @@ const dims = wt.dims;
+ const slots = wt.slots;
+ const moe_w = wt.moe_w;
+ 
++fn highPriority() bool {
++    const v = std.c.getenv("TF_FLASHNEXT_SHARED_SIDE_PRIO") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "high");
++}
++
++fn poison() bool {
++    const v = std.c.getenv("TF_FLASHNEXT_SHARED_SIDE_POISON") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
+ /// On by default: its slot rows of y are apart from the routed experts', so the bits match; =0 runs it after them.
+ pub fn on() bool {
+     const v = std.c.getenv("TF_FLASHNEXT_SHARED_SIDE") orelse return true;
+@@ -21,7 +31,7 @@ pub const Side = struct {
+     join: cuda.Event,
+ 
+     pub fn init(d: *const cuda.Driver) !Side {
+-        var st = try cuda.Stream.init(d, true);
++        var st = if (highPriority()) try cuda.Stream.initPriority(d, .highest) else try cuda.Stream.init(d, true);
+         errdefer st.deinit();
+         var f = try cuda.Event.init(d, false);
+         errdefer f.deinit();
+@@ -39,6 +49,13 @@ pub const Side = struct {
+ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize, direct_shared: bool) !void {
+     const s = pass.s;
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
++    if (poison() and st.handle != pass.stream.handle) {
++        const d = st.d;
++        inline for (.{ .{ s.shared_gate, n * moe_w * 2 }, .{ s.shared_up, n * moe_w * 2 }, .{ s.shared_act, n * moe_w * 2 }, .{ s.shared_out, n * dims * 4 } }) |b| {
++            try d.check(d.api.cuMemsetD8Async(b[0], 0xff, b[1], st.handle), "cuMemsetD8Async");
++        }
++        if (s.native_part != 0) try d.check(d.api.cuMemsetD8Async(s.native_part, 0xff, 8 * n * dims * 4, st.handle), "cuMemsetD8Async");
++    }
+     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, moe_w);
+diff --git a/zig/src/families/flashnext/cuda_gdn.zig b/zig/src/families/flashnext/cuda_gdn.zig
+index d72e983ce..07864f409 100644
+--- a/zig/src/families/flashnext/cuda_gdn.zig
++++ b/zig/src/families/flashnext/cuda_gdn.zig
+@@ -16,6 +16,14 @@ pub const proj_width: usize = conv_dim + nv * dv + 2 * nv;
+ pub const value_dim: usize = nv * dv;
+ pub const groups: usize = value_dim / qmm.group;
+ 
++/// One lane of a shared verification round for flashnext_batch's lane kernels.
++pub const Lane = extern struct {
++    proj: u64, conv: u64, proj_save: u64, hist_save: u64, qn: u64, log: u64, ctl: u64,
++    state_in: u64, state_out: u64, ys: u64, rows: c_int,
++};
++pub const lanes_max = 8;
++pub const Lanes = extern struct { lane: [lanes_max]Lane, count: c_int, max_rows: c_int };
++
+ const symbol: [:0]const u8 = "flashnext_gdn_chain";
+ 
+ const toBf16 = @import("core").bf16_round.bits;
+diff --git a/zig/src/families/flashnext/cuda_knobs.zig b/zig/src/families/flashnext/cuda_knobs.zig
+index ed3070b6c..fd26a7859 100644
+--- a/zig/src/families/flashnext/cuda_knobs.zig
++++ b/zig/src/families/flashnext/cuda_knobs.zig
+@@ -24,3 +24,9 @@ pub fn sharedDirect() bool {
+     const value = std.c.getenv("TF_FLASHNEXT_PROMPT_SHARED_DIRECT") orelse return false;
+     return std.mem.eql(u8, std.mem.span(value), "1");
+ }
++
++/// TF_FLASHNEXT_GDN_LANES=1 batches late-logged shared-round DeltaNet lanes into three launches per layer.
++pub fn gdnLanes() bool {
++    const v = std.c.getenv("TF_FLASHNEXT_GDN_LANES") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}

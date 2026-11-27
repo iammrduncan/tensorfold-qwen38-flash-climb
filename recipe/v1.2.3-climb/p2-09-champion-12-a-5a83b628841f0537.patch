@@ -1,0 +1,211 @@
+From 8bc592c8f0d0b8cb44b02093936e8a566024e546 Mon Sep 17 00:00:00 2001
+From: thermite <thermite@localhost>
+Date: Tue, 10 Nov 2026 07:23:16 +0000
+Subject: [PATCH] thermite attempt a-5a83b628841f0537
+
+Use one shared-direct prompt path: suppress sharedScatter only under the same eligibility predicate that marks pending_shared_direct, then consume shared_out through dedicated ABI-matched HC writeback and fused writeback-normalize kernels. This removes the per-row shared-output copy while preserving the slot FMA order and prevents the prior mode-3 argument mismatch and unwritten-slot read.
+---
+ zig/kernels/cuda/flashnext_hc.cu                 |  8 +++++++-
+ zig/src/families/flashnext/cuda_batch.zig        |  6 +++---
+ zig/src/families/flashnext/cuda_batch_hc.zig     |  4 ++++
+ zig/src/families/flashnext/cuda_batch_side.zig   |  6 ++----
+ zig/src/families/flashnext/cuda_glue.zig         | 16 ++++++++++++----
+ zig/src/families/flashnext/cuda_knobs.zig        |  7 +++++++
+ zig/src/families/flashnext/cuda_moe_native.zig   |  2 +-
+ zig/src/families/flashnext/cuda_shared_split.zig |  8 ++++++--
+ 8 files changed, 42 insertions(+), 15 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 027b35609..0ce4a3dd2 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -116,7 +116,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_moe(const __nv
+     hc_writeback<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, 0, D, S, TOPK, SLOTS, 1);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_moe_sh(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_shared(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+                                                                          const __nv_bfloat16* INJ, const float* Y,
+                                                                          const float* WTS, const float* SHARED, int D, int S, int TOPK,
+                                                                          int SLOTS) {
+@@ -202,6 +202,12 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_moe(const
+     hc_writeback_norm<2, 10, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_shared(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
++    const __nv_bfloat16* INJ, const float* Y, const float* WTS, const float* SHARED, const float* SCALE, __nv_bfloat16* NORM,
++    float eps, int TOPK, int SLOTS) {
++    hc_writeback_norm<3, 10, 4>(H, HOUT, PSS, SHARED, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
++}
++
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+     const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD) {
+     hc_writeback_norm<4, 10, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index f52f4d089..98301696c 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -122,7 +122,7 @@ pub fn Pass(comptime Tri: type) type {
+         /// The pending write-back's branch sits in fp32 in moe_f32 (something added to it, or it is kept).
+         pending_f32: bool = false,
+         /// The pending MoE branch uses the shared expert's fp32 output directly instead of a copy in y.
+-        shared_direct: bool = false,
++        pending_shared_direct: bool = false,
+         /// This layer's out projection leaves part's other slices alone; its writeback adds the zero slice once.
+         zero_slices: bool = false,
+         /// stageWindow queued the pass's uploads (ids, positions, n-gram rows): it launches kernels alone (graphs).
+@@ -187,8 +187,8 @@ pub fn Pass(comptime Tri: type) type {
+             }
+             const y = s.y + r0 * slots * dims * 4;
+             const wts = s.wts + r0 * slots * 4;
+-            if (self.shared_direct) {
+-                self.shared_direct = false;
++            if (self.pending_shared_direct) {
++                self.pending_shared_direct = false;
+                 try self.tri.hcWriteback(h, h, pss, s.shared_out + r0 * dims * 4, "*fp32", inj, y, "*fp32", wts, "*fp32", rs, n, dims, streams, 3, 10, 11, 1);
+                 return;
+             }
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index a4970fbd1..572b54d6f 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -41,6 +41,10 @@ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+     }
+     const y = s.y + r0 * slots * dims * 4;
+     const wts = s.wts + r0 * slots * 4;
++    if (pass.pending_shared_direct) {
++        pass.pending_shared_direct = false;
++        return pass.tri.hcWritebackNorm(h, h, pss, s.shared_out + r0 * dims * 4, inj, y, wts, scale, norm, eps, rs, n, dims, streams, 3, 10, 11, 1);
++    }
+     try pass.tri.hcWritebackNorm(h, h, pss, dummy, inj, y, wts, scale, norm, eps, rs, n, dims, streams, 2, 10, 11, 1);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 5fff1b0f5..258add64d 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -60,10 +60,8 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize, direct_sha
+     try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, moe_w);
+     try pass.k.nativeMatmul(st, s.shared_act, moe_w, n, native.shared[2].native.?, s.shared_out, s.native_part, .f32);
+-    const direct = direct_shared and pass.hooks.prompt and knobs.sharedDirect() and
+-        (pass.hooks.logits == .none or pass.hooks.streams != 0) and pass.hooks.moe_add == null and
+-        pass.m.pocket == null and native.world == 1;
+-    if (direct) pass.shared_direct = true else try glue.sharedScatter(st, s.shared_out, s.y, n, dims, slots);
++    const direct = knobs.sharedDirectEligible(pass, native, direct_shared);
++    if (direct) pass.pending_shared_direct = true else try glue.sharedScatter(st, s.shared_out, s.y, n, dims, slots);
+ }
+ 
+ /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index a290d9bb3..f211cb01d 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -34,11 +34,12 @@ pub const Pg = extern struct { pt: u64 = 0, ps: i64 = 0, ptok: c_int = 0 };
+ const Fns = struct {
+     wb0: cuda.Function,
+     wb_moe: cuda.Function,
+-    wb_moe_sh: cuda.Function,
++    wb_shared: cuda.Function,
+     wb_slices: cuda.Function,
+     // each writeback with fn_hc_normalize in one block a row (2560 columns, 4 streams): the same bits
+     wbn0: cuda.Function,
+     wbn_moe: cuda.Function,
++    wbn_shared: cuda.Function,
+     wbn_slices: cuda.Function,
+     normalize: cuda.Function,
+     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
+@@ -137,10 +138,11 @@ pub const Glue = struct {
+         g.f = .{
+             .wb0 = try g.hc.function("fn_hc_writeback0"),
+             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
+-            .wb_moe_sh = try g.hc.function("fn_hc_writeback_moe_sh"),
++            .wb_shared = try g.hc.function("fn_hc_writeback_shared"),
+             .wb_slices = try g.hc.function("fn_hc_writeback_slices"),
+             .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
+             .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
++            .wbn_shared = try g.hc.function("fn_hc_writeback_norm_shared"),
+             .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
+             .normalize = try g.hc.function("fn_hc_normalize"),
+             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
+@@ -530,6 +532,12 @@ pub const Glue = struct {
+                 ints(&a, &.{ topk, slots });
+                 try go(g.f.wbn_moe, s, grid, 256, 0, &a);
+             },
++            3 => {
++                ptrs(&a, &.{ h, hout, pss, inj, y, wts, branch, scale, norm });
++                a.add(eps);
++                ints(&a, &.{ topk, slots });
++                try go(g.f.wbn_shared, s, grid, 256, 0, &a);
++            },
+             4 => {
+                 ptrs(&a, &.{ h, hout, pss, branch, inj });
+                 a.add(@as(i64, @intCast(rs)));
+@@ -559,9 +567,9 @@ pub const Glue = struct {
+                 try go(g.f.wb_moe, s, grid, 256, 0, &a);
+             },
+             3 => {
+-                ptrs(&a, &.{ h, hout, pss, branch, inj, y, wts });
++                ptrs(&a, &.{ h, hout, pss, inj, y, wts, branch });
+                 ints(&a, &.{ dims, streams, topk, slots });
+-                try go(g.f.wb_moe_sh, s, grid, 256, 0, &a);
++                try go(g.f.wb_shared, s, grid, 256, 0, &a);
+             },
+             4 => {
+                 ptrs(&a, &.{ h, hout, pss, branch, inj });
+diff --git a/zig/src/families/flashnext/cuda_knobs.zig b/zig/src/families/flashnext/cuda_knobs.zig
+index fd26a7859..ee882725e 100644
+--- a/zig/src/families/flashnext/cuda_knobs.zig
++++ b/zig/src/families/flashnext/cuda_knobs.zig
+@@ -25,6 +25,13 @@ pub fn sharedDirect() bool {
+     return std.mem.eql(u8, std.mem.span(value), "1");
+ }
+ 
++/// The scatter may be skipped only when this pass's writeback will consume the shared output directly.
++pub fn sharedDirectEligible(pass: anytype, native: anytype, enabled: bool) bool {
++    return enabled and pass.hooks.prompt and sharedDirect() and
++        (pass.hooks.logits == .none or pass.hooks.streams != 0) and pass.hooks.moe_add == null and
++        pass.m.pocket == null and native.world == 1;
++}
++
+ /// TF_FLASHNEXT_GDN_LANES=1 batches late-logged shared-round DeltaNet lanes into three launches per layer.
+ pub fn gdnLanes() bool {
+     const v = std.c.getenv("TF_FLASHNEXT_GDN_LANES") orelse return false;
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 16ded39c1..dca29b24d 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -32,7 +32,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act),
+         else => return error.UnsupportedQuantization,
+     }
+-    if (side != null) try shared.join(self, side, native, n, direct_shared) else try @import("cuda_shared_split.zig").run(self, native, n);
++    if (side != null) try shared.join(self, side, native, n, direct_shared) else try @import("cuda_shared_split.zig").run(self, native, n, direct_shared);
+     if (native.world != 1) {
+         const collective = self.m.collective orelse return error.TensorParallelUnavailable;
+         try collective.sum(self.stream, s.y, pairs * dims);
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index 26bbcd2ca..c8f89aab6 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -2,8 +2,9 @@
+ const wt = @import("cuda_prompt_wt.zig");
+ const ops = @import("cuda_batch_ops.zig");
+ const mixed = @import("cuda_mixed_experts.zig");
++const knobs = @import("cuda_knobs.zig");
+ 
+-pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
++pub fn run(self: anytype, native: *const mixed.Owned, n: usize, direct_shared: bool) !void {
+     if (!native.split_shared and native.rank != 0) return;
+     const s = self.s;
+     const dims = wt.dims;
+@@ -23,5 +24,8 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+     if (native.split_shared) {
+         // Every routed slot and the peer's output columns stay at the zeros set before the expert launches.
+         try ops.copyCols(self.k, self.stream, s.shared_out, dims, s.y + (wt.slots - 1) * dims * 4 + native.rank * dims * 2, wt.slots * dims * 2, dims, n);
+-    } else try glue.sharedScatter(self.stream, s.shared_out, s.y, n, dims, wt.slots);
++    } else {
++        const direct = knobs.sharedDirectEligible(self, native, direct_shared);
++        if (direct) self.pending_shared_direct = true else try glue.sharedScatter(self.stream, s.shared_out, s.y, n, dims, wt.slots);
++    }
+ }
