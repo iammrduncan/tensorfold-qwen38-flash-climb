@@ -91,10 +91,16 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
     const int warp = threadIdx.x >> 5;
     for (int s = 0; s < S; ++s) {
         const long long at = static_cast<long long>(r) * S * D + static_cast<long long>(s) * D + d;
-        float hv = bf(H[at]);
+        const __nv_bfloat16 hbits = H[at];
+        float hv = bf(hbits);
         if constexpr (MODE != 0) {
             hv = rbf(__fmaf_rn(branch, bf(INJ[r * S + s]), hv));
-            HOUT[at] = __float2bfloat16_rn(hv);
+            const __nv_bfloat16 out = __float2bfloat16_rn(hv);
+            if constexpr (MODE == 3) {
+                if (__bfloat16_as_ushort(out) != __bfloat16_as_ushort(hbits)) HOUT[at] = out;
+            } else {
+                HOUT[at] = out;
+            }
         }
         const float ss = warp_sum(__fmul_rn(hv, hv));
         if ((threadIdx.x & 31) == 0) red[warp][s] = ss;
@@ -162,10 +168,16 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const long long at = static_cast<long long>(r) * S * D + static_cast<long long>(s) * D + d;
-            float v = bf(H[at]);
+            const __nv_bfloat16 hbits = H[at];
+            float v = bf(hbits);
             if constexpr (MODE != 0) {
                 v = rbf(__fmaf_rn(branch, bf(INJ[r * S + s]), v));
-                HOUT[at] = __float2bfloat16_rn(v);
+                const __nv_bfloat16 out = __float2bfloat16_rn(v);
+                if constexpr (MODE == 3) {
+                    if (__bfloat16_as_ushort(out) != __bfloat16_as_ushort(hbits)) HOUT[at] = out;
+                } else {
+                    HOUT[at] = out;
+                }
             }
             hv[c][s] = v;
             const float ss = warp_sum(__fmul_rn(v, v));
