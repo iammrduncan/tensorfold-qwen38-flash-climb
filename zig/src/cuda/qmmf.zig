@@ -173,6 +173,7 @@ fn loadTiles(mod: Module, comptime mode: Mode, comptime f32_out: bool) ![7]Funct
 
 pub const Lane = struct {
     mod: Module,
+    ck_mod: Module,
     fns: [modes.len][7]Function, // per mode: lane16, lane16c, lane32, lane32c, lane64, lane64c, fused
     f32_fns: [modes.len][7]Function,
     reduce: [2]Function, // by Out
@@ -185,8 +186,11 @@ pub const Lane = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.qmmf);
         errdefer mod.unload();
+        var ck_mod = try Module.load(d, kernels.ck_experts);
+        errdefer ck_mod.unload();
         var l: Lane = .{
             .mod = mod,
+            .ck_mod = ck_mod,
             .fns = undefined,
             .f32_fns = undefined,
             .reduce = undefined,
@@ -205,15 +209,20 @@ pub const Lane = struct {
             l.half[mi][oi][ci] = f;
         };
         inline for (.{ false, true }, 0..) |f32_out, oi| {
-            l.wide[oi] = try mod.function(wideSymbol(f32_out));
+            l.wide[oi] = try ck_mod.function(wideSymbol(f32_out));
             try l.wide[oi].allowDynamicShared(wide_shared);
         }
+        const cvt = try ck_mod.global("tf_ck_native_cvt");
+        var native_cvt: i32 = 0;
+        try d.check(d.api.cuMemcpyDtoH_v2(&native_cvt, cvt.ptr, @sizeOf(i32)), "cuMemcpyDtoH");
+        std.log.info("qmmf dense MXFP8 native e4m3x2 conversion: {d}", .{native_cvt});
         l.half_below = halfBelow();
         return l;
     }
 
     pub fn unload(l: *Lane) void {
         l.mod.unload();
+        l.ck_mod.unload();
     }
 
     /// Slice partials a call needs (fp32 [sk][m][n]) when it reduces them, else 0.

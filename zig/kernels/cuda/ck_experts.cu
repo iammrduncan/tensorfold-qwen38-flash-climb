@@ -8,6 +8,15 @@
 #include "nvfp4q.cuh"
 #include "common/qmm_frag.cuh"
 
+// The dense MXFP8 tile can use PTX 9.2 only in this sm_121a image.
+#if (__CUDACC_VER_MAJOR__ > 13) || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+#define TF_QMMF_NATIVE_E4M3_CVT 1
+extern "C" __device__ int tf_ck_native_cvt = 1;
+#else
+extern "C" __device__ int tf_ck_native_cvt = 0;
+#endif
+#define TF_QMMF_DENSE_ONLY 1
+
 namespace tf_ck4 {
 
 __device__ __forceinline__ float bf(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
@@ -21,6 +30,9 @@ __device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a 
 #include "common/unpack8_value.cuh"
 
 }  // namespace tf_ck4
+
+// Reuse qmmf's tile body and instantiate its dense MXFP8 prompt tile in this sm_121a image.
+#include "qmmf.cu"
 
 // Row r's 16-input block b: an e4m3 scale e4m3(g * amax / 6) at scales[r][b], codes e2m1(x * g / scale) at codes[r].
 extern "C" __global__ void __launch_bounds__(128)
