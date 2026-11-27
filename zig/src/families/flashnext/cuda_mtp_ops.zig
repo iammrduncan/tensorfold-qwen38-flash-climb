@@ -41,6 +41,12 @@ const max_rows = mtp.max_rows;
 const proj_bytes = mtp.proj_bytes;
 const fc_sk = mtp.fc_sk;
 const piece_rows = mtp.piece_rows;
+
+fn headPieceRows() usize {
+    const raw = std.c.getenv("TF_FLASHNEXT_HEAD_PIECE") orelse return piece_rows;
+    const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return piece_rows;
+    return if (n == 0) piece_rows else n;
+}
 const pss_n = mtp.pss_n;
 /// Streams one batched head pass drafts for at most.
 pub const max_lanes: usize = 16;
@@ -236,9 +242,10 @@ pub fn Ops(comptime Tri: type) type {
             const h = o.h;
             if (next.len == 0) return;
             if (d.len + next.len > d.cap) return error.PromptTooLong;
-            const want = @max(@as(usize, 32), 2 * @min(next.len, piece_rows));
+            const requested_piece = headPieceRows();
+            const want = @max(@as(usize, 32), 2 * @min(next.len, requested_piece));
             const s = try e.reserve(want);
-            const piece = @max(@as(usize, 1), @min(piece_rows, s.cap / 2));
+            const piece = @max(@as(usize, 1), @min(requested_piece, s.cap / 2));
             // the engine's block scores (the passes share one stream), for rows past 2,048 keys of the head's cache
             const score_rows = try e.reserveScores(d.cap, piece);
             var p: batch.Pass(Tri) = .{

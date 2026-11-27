@@ -14,9 +14,9 @@ pub fn chunkRows() !usize {
     return parseChunk(if (std.c.getenv("TF_FLASHNEXT_CHUNK")) |v| std.mem.span(v) else null);
 }
 
-/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, at least 8192; below `busy`, refused.
+/// TF_FLASHNEXT_CHUNK_SOLO's rows for a pass no other stream waits on: unset, at least 12288; below `busy`, refused.
 pub fn parseSolo(v: ?[]const u8, busy: usize) !usize {
-    const s = v orelse return @max(busy, 8192);
+    const s = v orelse return @max(busy, 12288);
     const n = parseChunk(s) catch return error.BadChunk;
     if (n < busy) return error.BadChunk;
     return n;
@@ -52,9 +52,9 @@ test "TF_FLASHNEXT_CHUNK takes 1 to the largest measured pass and refuses the re
     for ([_][]const u8{ "0", "16385", "-1", "4k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseChunk(bad));
 }
 
-test "TF_FLASHNEXT_CHUNK_SOLO defaults to 8192 rows, takes the busy chunk to the largest pass and refuses the rest" {
-    try std.testing.expectEqual(@as(usize, 8192), try parseSolo(null, 1536));
-    try std.testing.expectEqual(@as(usize, 8192), try parseSolo(null, 3072));
+test "TF_FLASHNEXT_CHUNK_SOLO defaults to 12288 rows, takes the busy chunk to the largest pass and refuses the rest" {
+    try std.testing.expectEqual(@as(usize, 12288), try parseSolo(null, 1536));
+    try std.testing.expectEqual(@as(usize, 12288), try parseSolo(null, 3072));
     try std.testing.expectEqual(@as(usize, 8192), try parseSolo("8192", 1536));
     try std.testing.expectEqual(@as(usize, 1536), try parseSolo("1536", 1536));
     for ([_][]const u8{ "1024", "0", "16385", "8k", "" }) |bad| try std.testing.expectError(error.BadChunk, parseSolo(bad, 1536));
