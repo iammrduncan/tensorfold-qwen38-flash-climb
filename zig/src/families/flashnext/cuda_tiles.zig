@@ -132,7 +132,7 @@ fn pickDown(n: usize) usize {
 }
 
 /// Rows [r0, r0 + n)'s native read-out in three launches (nativeFused weights): the down projection over the streams normed in
-/// shared memory, fn_hc_reduce_act, the up projection with its mix: the five-launch chain's bytes, no normed rows in memory.
+/// shared memory, fn_hc_reduce_act, the up projection with its mix.
 pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Scratch, hc_w: HcW, r0: usize, n: usize) !void {
     const down = hc_w.down.native.?;
     const up = hc_w.up.native.?;
@@ -147,12 +147,16 @@ pub fn readoutNative(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *S
     const rinv = s.rinv + r0 * streams * 4;
     try tri.hcRinv(pss, rinv, eps, n, dims, nc, streams);
     var a: cuda.Args = .{};
-    for ([_]u64{ h, rinv, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
+    const mt = tk.hcn_down_mt[di];
+    const use_prenorm = mt == 4;
+    const h_down = if (use_prenorm) s.norm + r0 * wide * 2 else h;
+    for ([_]u64{ h_down, rinv, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
     const down_n: usize = @intCast(down.n);
     const down_k: usize = @intCast(down.k);
     for ([_]usize{ n, down_n, down_k, cuda.qmmf.splitK(down_n, down_k), dims, nc, streams }) |v| a.add(cint(v));
     a.add(eps);
-    try cuda.launch.launch(k.tiles.hcn_down[di], .{ .grid = .{ .x = @intCast(cdiv(n, bm_d) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(tk.hcn_down_mt[di]) }, stream, &a);
+    const down_kernel = if (use_prenorm) k.tiles.hcn_dv2[3] else k.tiles.hcn_down[di];
+    try cuda.launch.launch(down_kernel, .{ .grid = .{ .x = @intCast(cdiv(n, bm_d) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(mt) }, stream, &a);
     try tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
     const ui = pickTile(&tk.hcn_up_mt, "TF_FLASHNEXT_HC2_UP", 3);
     const bm_u = 16 * tk.hcn_up_mt[ui];

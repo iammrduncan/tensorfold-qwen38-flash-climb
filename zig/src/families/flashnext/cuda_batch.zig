@@ -472,7 +472,7 @@ pub fn Pass(comptime Tri: type) type {
             const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
             self.zero_slices = false;
             if (self.hc2Eligible(lw.mlp_hc, n, .{})) {
-                try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
                 try tiles.readoutNative(self.tri, self.k, self.stream, s, lw.mlp_hc, 0, n);
             } else if (hc.fuses(self, lw.mlp_hc, n, .{})) {
                 try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
@@ -674,7 +674,7 @@ pub fn Pass(comptime Tri: type) type {
                     continue;
                 }
                 if (self.hc2Eligible(lw.attn_hc, n, keep.attn_hc)) {
-                    try self.writeback(0, n);
+                    try hc.writebackNorm(self, lw.attn_hc, 0, n);
                     try tiles.readoutNative(self.tri, self.k, self.stream, self.s, lw.attn_hc, 0, n);
                 } else if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
@@ -693,7 +693,7 @@ pub fn Pass(comptime Tri: type) type {
                 const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
                 self.zero_slices = false;
                 if (self.hc2Eligible(lw.mlp_hc, n, keep.mlp_hc)) {
-                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
                     try tiles.readoutNative(self.tri, self.k, self.stream, self.s, lw.mlp_hc, 0, n);
                 } else if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
                     try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
