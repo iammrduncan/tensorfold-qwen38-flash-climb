@@ -351,9 +351,10 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
     for (int i = 0; i < P::XPT; ++i)
       if (xsrc[i] && ((tid + i * P::THREADS) % P::XC) < ng * 4) cp16(xs + xdst[i], xsrc[i] + (size_t)g0 * 32);
     uint4* ws = xs + P::XU;
-    for (int q = tid; q < cbs * P::SG * P::WB; q += P::THREADS) {
-      const int j = q / (P::SG * P::WB), o = q - j * P::SG * P::WB;
-      if (o < ng * P::WB) cp16(ws + q, wsrc + ((size_t)j * KG + g0) * P::WB + o);
+    if (wn < cbs) {
+      const int slab = wn * P::SG * P::WB;
+      for (int o = lane; o < ng * P::WB; o += 32)
+        cp16(ws + slab + o, wsrc + ((size_t)wn * KG + g0) * P::WB + o);
     }
   };
   constexpr int TA = NT > 0 ? NT : 1;  // array extent
@@ -381,7 +382,7 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
     cp_commit();
     if (!active) continue;
     const uint4* xs = sm + (k % STAGES) * P::SU;
-#pragma unroll
+#pragma unroll 1
     for (int gi = 0; gi < P::SG; ++gi) {
       if (k * P::SG + gi >= KG) break;
       const uint4* ws = xs + P::XU + (wn * P::SG + gi) * P::WB;

@@ -318,13 +318,18 @@ extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act(const float*
     __shared__ float a_s[1024];
     const int r = blockIdx.x, i = threadIdx.x;
     if (i < LOW + (HAS_INJ ? S : 0)) {
-        float part[32];
+        float v;
+        if (SK == 1) {
+            v = PART[static_cast<long long>(r) * NDN + i];
+        } else {
+            float part[32];
 #pragma unroll
-        for (int s = 0; s < 32; ++s) part[s] = s < SK ? PART[(static_cast<long long>(s) * M + r) * NDN + i] : 0.0f;
-        float v = part[0];
+            for (int s = 0; s < 32; ++s) part[s] = s < SK ? PART[(static_cast<long long>(s) * M + r) * NDN + i] : 0.0f;
+            v = part[0];
 #pragma unroll
-        for (int s = 1; s < 32; ++s)
-            if (s < SK) v = __fadd_rn(v, part[s]);
+            for (int s = 1; s < 32; ++s)
+                if (s < SK) v = __fadd_rn(v, part[s]);
+        }
         v = rbf(__fdiv_rn(rbf(v), static_cast<float>(S)));
         if (i < LOW) {
             const float a = bsilu(v);
