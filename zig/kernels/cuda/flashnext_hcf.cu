@@ -434,8 +434,9 @@ __device__ __forceinline__ void down_body2(const __nv_bfloat16* __restrict__ H, 
     const int KG = K / 64, per = KG / SK;
     const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
 
-    for (int i = tid; i < BM * SS; i += DN_THREADS)
-        rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
+    if constexpr (XFORM)
+        for (int i = tid; i < BM * SS; i += DN_THREADS)
+            rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
 
     const uint2* wp[3];
     bool valid[3];
@@ -598,7 +599,7 @@ struct UpShape {
     static constexpr int SMEM = (A > PARTS ? A : PARTS) + HS + RV;
 };
 
-template <int MT, int KG, int DBG = 0>
+template <int MT, int KG, int DBG = 0, bool PRENORM = false>
 __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
                                            const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
                                            const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
@@ -640,7 +641,8 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
               H + static_cast<size_t>(row) * (SS * D) + s * D + d0 + q * 8, m0 + r < M);
     }
     commit();
-    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
+    if constexpr (!PRENORM)
+        for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = PSS[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
     wait<0>();
     __syncthreads();
 
@@ -691,7 +693,8 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int rr = i * 16 + g8 + 8 * (e >> 1), dd = (q0 + j) * 8 + 2 * t4 + (e & 1);
-                const float nv = rbf(__fmul_rn(__fmul_rn(bf(Hs[(rr * SS + sw) * 32 + dd]), rinv_s[rr * SS + sw]), SCALE[sw * D + d0 + dd]));
+                const float nv = PRENORM ? bf(Hs[(rr * SS + sw) * 32 + dd]) :
+                    rbf(__fmul_rn(__fmul_rn(bf(Hs[(rr * SS + sw) * 32 + dd]), rinv_s[rr * SS + sw]), SCALE[sw * D + d0 + dd]));
                 part[(sw * BM + rr) * 32 + dd] = rbf(__fmul_rn(bsig(rbf(acc[i][j][e])), nv));
             }
     __syncthreads();
@@ -726,7 +729,14 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
         const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W, const __nv_bfloat16* __restrict__ H,         \
         const float* __restrict__ PSS, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,               \
         float* __restrict__ XSM, int M, int D, int NC, float eps) {                                                       \
-        hcn::upmix_body<MT, KG, 0>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);                                     \
+        hcn::upmix_body<MT, KG, 0, false>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);                              \
+    }
+#define HCN_UP_NORM(NAME, MT, KG)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                               \
+        const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W, const __nv_bfloat16* __restrict__ H,         \
+        const float* __restrict__ PSS, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,               \
+        float* __restrict__ XSM, int M, int D, int NC, float eps) {                                                       \
+        hcn::upmix_body<MT, KG, 0, true>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);                               \
     }
 
 HCN_DOWN(fn_hcn_down2, 2, 3)
@@ -736,6 +746,9 @@ HCN_DOWN(fn_hcn_down8, 8, 3)
 HCN_UP(fn_hcn_up2_k5, 2, 5)
 HCN_UP(fn_hcn_up3_k5, 3, 5)
 HCN_UP(fn_hcn_up4_k5, 4, 5)
+HCN_UP_NORM(fn_hcn_up2_k5_norm, 2, 5)
+HCN_UP_NORM(fn_hcn_up3_k5_norm, 3, 5)
+HCN_UP_NORM(fn_hcn_up4_k5_norm, 4, 5)
 
 #define HCN_DOWN2(NAME, MT, XF)                                                                                            \
     extern "C" __global__ void __launch_bounds__(hcn::DN_THREADS) NAME(                                                   \

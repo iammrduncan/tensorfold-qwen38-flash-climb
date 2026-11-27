@@ -22,7 +22,7 @@ __device__ __forceinline__ void scores_body(const __nv_bfloat16* __restrict__ IQ
                                             float* __restrict__ SC, int NB, int RATIO, int TOP, int rows,
                                             const Pg& pg) {
     __shared__ float4 qs[R][HI][DI / 4];
-    const int r0 = blockIdx.x * R, b = blockIdx.y * 256 + threadIdx.x;
+    const int r0 = (gridDim.x - 1 - blockIdx.x) * R, b = blockIdx.y * 256 + threadIdx.x;
     const int pos0 = POS0[0];
     const int last = min(r0 + R, rows) - 1;
     const int cmax = (pos0 + last + 1) / RATIO;

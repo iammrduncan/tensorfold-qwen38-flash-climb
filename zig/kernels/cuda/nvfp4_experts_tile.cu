@@ -15,7 +15,7 @@ using tf_common::cp4;
 
 using tf_common::fp4pair;
 
-using tf_common::e4m3f;
+using tf_common::e4m3pair;
 
 __device__ __forceinline__ void mma0(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
 
@@ -56,8 +56,10 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
       const uint32_t b0 = fp4pair(word, 8 * h), b1 = fp4pair(word, 8 * h + 4);
       const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
       const int sh = (j & 1) * 16;
-      sc[f & 1][0] = e4m3f((sw >> sh) & 0xFFu);
-      sc[f & 1][1] = e4m3f((sw >> (sh + 8)) & 0xFFu);
+      const uint32_t scale_pair = e4m3pair(((sw >> sh) & 0xFFu) | (((sw >> (sh + 8)) & 0xFFu) << 16));
+      const __nv_bfloat162 scale_bf = *reinterpret_cast<const __nv_bfloat162*>(&scale_pair);
+      sc[f & 1][0] = __bfloat162float(__low2bfloat16(scale_bf));
+      sc[f & 1][1] = __bfloat162float(__high2bfloat16(scale_bf));
 #pragma unroll
       for (int r = 0; r < RT; ++r) mma0(pp[f & 1][r], xf[r][h][0], xf[r][h][1], xf[r][h][2], xf[r][h][3], b0, b1);
     }
@@ -175,7 +177,10 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
   const int groups = (NB + WARPS - 1) / WARPS;
   const int units = __ldg(counts) * groups;
   for (int unit = blockIdx.x; unit < units; unit += gridDim.x) {
-    const int it = unit / groups, cg = unit - it * groups;
+    const int band = unit / (4 * groups), first_item = band * 4;
+    const int band_items = min(4, __ldg(counts) - first_item);
+    const int within = unit - first_item * groups, cg = within / band_items;
+    const int it = first_item + within - cg * band_items;
     const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
     if (e == skip) continue;
     const int cb = cg * WARPS + wp;

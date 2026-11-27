@@ -73,6 +73,25 @@ pub fn zeros(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, 
     };
     return made(cuda.DeviceBuffer, gpa, n, Zeroed{ .driver = driver, .stream = stream, .len = len });
 }
+/// `n` cache buffers allocated without clearing: each consumed row is written before attention can read it.
+pub fn cacheBuffers(gpa: std.mem.Allocator, driver: *cuda.Driver, n: usize, len: usize) ![]cuda.DeviceBuffer {
+    const Allocated = struct {
+        driver: *cuda.Driver,
+        len: usize,
+        fn make(a: @This()) !cuda.DeviceBuffer {
+            return cuda.DeviceBuffer.alloc(a.driver, a.len);
+        }
+    };
+    const out = try gpa.alloc(cuda.DeviceBuffer, n);
+    var held: usize = 0;
+    errdefer {
+        for (out[0..held]) |*b| b.free();
+        gpa.free(out);
+    }
+    const a = Allocated{ .driver = driver, .len = len };
+    while (held < n) : (held += 1) out[held] = try a.make();
+    return out;
+}
 /// `n` buffers from `src.make`, each through `src.fill`; on a failure every buffer made so far is freed, the last too.
 fn made(comptime B: type, gpa: std.mem.Allocator, n: usize, src: anytype) ![]B {
     const out = try gpa.alloc(B, n);
@@ -327,10 +346,10 @@ pub const Engine = struct {
         seq.logits = try e.gpa.alloc(u8, vocab * 2);
         seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.convBytes(e.heads));
         seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.stateBytes(e.heads));
-        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
-        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
-        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
-        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, pooledBytes(cap));
+        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try cacheBuffers(e.gpa, e.driver, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
+        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try cacheBuffers(e.gpa, e.driver, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
+        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try cacheBuffers(e.gpa, e.driver, attn_n, sizes.indexBytes(cap));
+        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try cacheBuffers(e.gpa, e.driver, attn_n, pooledBytes(cap));
         seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
         try seq.tail.fill8(0, e.stream.handle);
         return seq;

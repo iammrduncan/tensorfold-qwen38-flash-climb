@@ -29,7 +29,7 @@ pub const Slices = struct { stride: usize, count: usize };
 
 /// The layer writeback's slices of part: the projection's and the zero slice at cap rows, else its own at n rows.
 pub fn slices(zero: bool, cap: usize, n: usize, out_slices: usize) Slices {
-    return if (zero) .{ .stride = cap * dims, .count = 2 } else .{ .stride = n * dims, .count = out_slices };
+    return if (zero) .{ .stride = cap * dims, .count = 0 } else .{ .stride = n * dims, .count = out_slices };
 }
 
 /// One rank's down kernel and sharedScatter write every MoE slot; another rank needs y cleared for the rank sum.

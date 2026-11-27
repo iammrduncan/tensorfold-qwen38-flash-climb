@@ -18,7 +18,7 @@ using tf_common::ld_nc2;
 using tf_common::ld_nc32;
 using tf_common::fp4pair;
 
-using tf_common::e4m3f;
+using tf_common::e4m3pair;
 
 template <int M>
 struct Stage {
@@ -54,8 +54,11 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const 
     for (int j = 0; j < NTW; ++j) {
       const uint32_t sw = j < 2 ? bq[m].x : bq[m].y, o = st.s[m] >> (j * 8);
       const int sh = (j & 1) * 16;
-      sf[j][0] = e4m3f(((sw >> sh) & 0xFFu) + (o & 15u));
-      sf[j][1] = e4m3f(((sw >> (sh + 8)) & 0xFFu) + ((o >> 4) & 15u));
+      const uint32_t scale_pair = e4m3pair((((sw >> sh) & 0xFFu) + (o & 15u)) |
+                                           (((((sw >> (sh + 8)) & 0xFFu) + ((o >> 4) & 15u))) << 16));
+      const __nv_bfloat162 scale_bf = *reinterpret_cast<const __nv_bfloat162*>(&scale_pair);
+      sf[j][0] = __bfloat162float(__low2bfloat16(scale_bf));
+      sf[j][1] = __bfloat162float(__high2bfloat16(scale_bf));
     }
 #pragma unroll
     for (int h = 0; h < 2; ++h) {

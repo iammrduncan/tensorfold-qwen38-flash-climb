@@ -117,12 +117,12 @@ const Rig = struct {
         try r.writeback(zs.slices(p.zero_slices, cap, n, p.out_slices), n, out);
     }
 
-    /// fn_hc_writeback_slices' branch sum over part: slice 0, then each further slice added in fp32.
+    /// fn_hc_writeback_slices' branch sum over part, with WORLD=0's explicit +0.0f writeback.
     fn writeback(r: *Rig, sl: zs.Slices, n: usize, out: *std.ArrayList(u32)) !void {
         _ = r;
         for (0..n * dims) |i| {
             var acc: f32 = @bitCast(Emu.mem[i]);
-            for (1..sl.count) |j| acc += @as(f32, @bitCast(Emu.mem[j * sl.stride + i]));
+            if (sl.count == 0) acc += 0.0 else for (1..sl.count) |j| acc += @as(f32, @bitCast(Emu.mem[j * sl.stride + i]));
             try out.append(std.testing.allocator, @bitCast(acc));
         }
     }

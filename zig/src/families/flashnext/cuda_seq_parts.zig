@@ -62,9 +62,9 @@ pub fn newSeqIn(e: *Engine, cap: usize, block: cuda.DeviceBuffer) !Seq {
     seq.conv = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.convBytes(e.heads));
     seq.state = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.stateBytes(e.heads));
     seq.tail = viewAt(e.driver, &at, ple_tail_n * wide * 2);
-    seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
-    seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
-    seq.ikc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
-    seq.pooled = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.pooledBytes(cap));
+    seq.kc = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.keyBytesFor(e.kv, cap, e.heads));
+    seq.vc = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.valueBytesFor(e.kv, cap, e.heads));
+    seq.ikc = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.indexBytes(cap));
+    seq.pooled = try prompt.cacheBuffers(e.gpa, e.driver, attn_n, sizes.pooledBytes(cap));
     return seq;
 }

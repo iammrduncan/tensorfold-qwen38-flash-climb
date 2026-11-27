@@ -23,6 +23,7 @@ pub const hcn_updbg_names = [_][:0]const u8{ "fn_hcn_up3_k5_gemm", "fn_hcn_up3_k
 pub const hcn_dv2_names = [_][:0]const u8{ "fn_hcn_dv2_2", "fn_hcn_dv2_3", "fn_hcn_dv2_4", "fn_hcn_dv2_4_nx" };
 pub const hcn_dv2_mt = [_]usize{ 2, 3, 4, 4 };
 pub const hcn_up_names = [_][:0]const u8{ "fn_hcn_up2_k5", "fn_hcn_up3_k5", "fn_hcn_up4_k5" };
+pub const hcn_up_norm_names = [_][:0]const u8{ "fn_hcn_up2_k5_norm", "fn_hcn_up3_k5_norm", "fn_hcn_up4_k5_norm" };
 pub const hcn_up_mt = [_]usize{ 2, 3, 4 };
 /// hcn::DnShape's and hcn::UpShape's SMEM (K = 320).
 pub fn hcnDownSmem(mt: usize) u32 {
@@ -41,6 +42,7 @@ pub const TileKernels = struct {
     hcf_up: cuda.Function,
     hcn_down: [hcn_down_names.len]cuda.Function,
     hcn_up: [hcn_up_names.len]cuda.Function,
+    hcn_up_norm: [hcn_up_norm_names.len]cuda.Function,
     hcn_dv2: [hcn_dv2_names.len]cuda.Function,
     hcn_peak: cuda.Function,
     hcn_updbg: [hcn_updbg_names.len]cuda.Function,
@@ -73,6 +75,10 @@ pub const TileKernels = struct {
             try f.allowDynamicShared(hcnDownSmem(mt));
         }
         for (&k.hcn_up, hcn_up_names, hcn_up_mt) |*f, name, mt| {
+            f.* = try k.hcf_mod.function(name);
+            try f.allowDynamicShared(hcnUpSmem(mt));
+        }
+        for (&k.hcn_up_norm, hcn_up_norm_names, hcn_up_mt) |*f, name, mt| {
             f.* = try k.hcf_mod.function(name);
             try f.allowDynamicShared(hcnUpSmem(mt));
         }
