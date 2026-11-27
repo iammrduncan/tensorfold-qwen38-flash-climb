@@ -1,3 +1,90 @@
+# Qwen3.8 Flash Next on one DGX Spark: a Thermite hill climb
+
+![Thermite × Mia AI Lab × TensorFold. A Thermite core runs the hill climb on three DGX Sparks: runners 1 and 2 run experiments with Qwen 3.8 Flash on TensorFold and Mia's single-Spark recipe, runner 3 judges every run. Goal 1: prefill speed. Goal 2: decode speed.](assets/mia-tensorfold-thermite.png)
+
+This repository is a fork of [TensorFold](https://github.com/ashhart/TensorFold) where [Thermite](https://github.com/iammrduncan/thermite) hill-climbs [Mia AI Lab's recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold) for serving Qwen3.8 Flash Next on a single DGX Spark. AI agents propose changes to the engine's source, and a judge the agents can't change builds, measures and keeps or refuses each one. It is a collaboration of Thermite, Mia AI Lab and TensorFold, and what it finds goes back to the recipe and to TensorFold.
+
+## Where it stands (2026-11-27)
+
+The climb ran on TensorFold v1.2.3, with the recipe's patches brought to it, for three weeks. Prefill went from 1,603 to 2,730 tokens a second, with every reply to the judge's prompts the same, token for token:
+
+| Run | Prefill, tok/s | Kept changes | Branch |
+| --- | --- | --- | --- |
+| `flash-next-v123r-prefill-2`, 2026-11-06 to 11-19 | 1,603 → 2,377 (+48%) | 18 | `thermite/flash-next-v123r-prefill-2/champion` |
+| `flash-next-v123-prefill-c19-1`, 2026-11-19 to 11-27 | 2,313 → 2,730 (+16%) | 8 | `thermite/flash-next-v123-prefill-c19-1/champion` |
+
+Prefill is the geometric mean of cold prompts of 8,192, 32,768 and 65,536 tokens (2,690, 2,769 and 2,732 tok/s at the end). The second run started from the first's best and served at a 131,072-token window, where the first served at 262,144, so its start (2,313) is lower than the first's end. At the end, decode read 61.9 tok/s for one reply and 169.4 for five at once, on the climb's own bench.
+
+Meanwhile TensorFold reached v1.3.6 and the recipe followed it ([its pull request 94](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/94)). The climb's changes don't apply there as they are. So the climb starts again on this branch, `recipe-v1.3.6`, and carries its 25 kept changes over one by one, each measured again by the judge.
+
+## This branch: `recipe-v1.3.6`
+
+- TensorFold v1.3.6 (`f56b1420`).
+- The recipe's patches `0002` to `0005` as its pull request 94 applies them (commit `8c1de69`), one commit each, unchanged.
+- Logprobs on Flash Next's CUDA engine, for the judge's quality check: the first token's row (OpenAI `logprobs`) and every prompt row (vLLM's `prompt_logprobs`), carried over from the v1.2.3 base.
+- The climb's 25 kept changes, as patches for the v1.2.3 base, in [`recipe/v1.2.3-climb/`](recipe/v1.2.3-climb/README.md). None is applied here: each is an experiment of the new climb.
+
+It is served the way the recipe on v1.3.6 serves it: its `TF_FLASHNEXT_*` settings, fp8 KV, vision, five requests at once, at a 131,072-token window.
+
+## Trying it on a Spark
+
+Both branches build as the recipe's `scripts/prepare.sh` builds TensorFold, with Zig 0.17.0 and the CUDA 13 toolchain of NVIDIA's PyTorch 26.07 container:
+
+```sh
+zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Doptimize=fast fatbins native
+```
+
+Each serves as the recipe's `start.sh` serves it, at the climb's window:
+
+```sh
+zig-out/native/bin/tensorfold-native serve <the checkpoint> --name Qwen3.8-Flash-Next \
+  --context 131072 --parallel 5 --max-tokens 32768 --temperature 1.0 --top-p 0.95 --top-k 20 \
+  --thinking --kv-cache fp8 --vision --vision-max-images 50 --vision-max-videos 4 --vision-image-tokens 16384
+```
+
+with `TENSORFOLD_MEMORY_RESERVE_GIB=9` and the recipe's `TENSORFOLD_*` limits. The checkpoint is NVIDIA's `nvidia/Qwen3.8-Flash-Next-FP4-Local` at revision `b9ce18a6`.
+
+- **This branch:** the recipe's v1.3.6 settings, from its `scripts/config.sh` in pull request 94.
+- **The climb's best on v1.2.3** (`thermite/flash-next-v123-prefill-c19-1/champion`): the recipe's settings of the v1.1.4 series, which the climb measured with:
+
+  ```sh
+  export TF_FLASHNEXT_DRAFTS=6 TF_FLASHNEXT_SAMPLED_HEADS=1 TF_FLASHNEXT_SAMPLE_CAND=1 TF_FLASHNEXT_GATHER_EARLY=1
+  export TF_FLASHNEXT_HOST_DRAW_THREADS=7 TF_FLASHNEXT_KEEP_LATE=1 TF_FLASHNEXT_GATHER_READ=pread TF_FLASHNEXT_DRAFT_AHEAD=1
+  export TF_FLASHNEXT_WARM_AHEAD=1 TF_FLASHNEXT_PREFILL_TAIL=512 TF_FLASHNEXT_PROMPT_HC2=1 TF_FLASHNEXT_PROMPT_SHARED_DIRECT=1
+  export TF_FLASHNEXT_PROMPT_EXPERT_TILE_ROWS=256 TF_FLASHNEXT_HEAD_PIECE=1536 TF_FLASHNEXT_PROMPT_GEMM2=1
+  export TF_FLASHNEXT_SHARED_SIDE=1 TF_FLASHNEXT_GDN_LANES=1 TF_FLASHNEXT_CONFIDENCE=-0.4 TF_FLASHNEXT_PRODUCT_STREAMS=5
+  ```
+
+The recipe's `tools/exact.py` and benchmark check either one against the recipe as released.
+
+## How the climb runs
+
+- **One Thermite rig:** a core, which runs the hill climb, and three runners, each a DGX Spark. Two run the agents' experiments; one is the judge's alone and measures every change.
+- **What agents change:** the engine's source (`zig/src/`, `zig/kernels/`). The serve flags and the recipe's settings stay as the recipe sets them.
+- **What wins:** prefill first; a tie on it goes to decode, then to five replies at once, then to the same two decodes sampled with a fixed seed. Decode may not fall more than 2% below the best so far.
+- **Quality:** every reply to the judge's fixed prompts, greedy, must be the starting point's, token for token, and a reply with drafts off must equal its drafted twin. The next-token distribution is checked at 43,006 positions of a long text: KL divergence, top-1 agreement and perplexity against the starting point. A change that moves any of them is never kept on its own: it waits for a person's decision, with its numbers.
+- **Held back:** the judge's prompts and texts are not in this repository, so no change can be tuned to them.
+
+## Branches
+
+| Branch | What it holds |
+| --- | --- |
+| `recipe-v1.3.6` | This branch: the new climb's starting point |
+| `thermite/flash-next-v123-prefill-c19-1/champion` | The climb's best on v1.2.3: 2,730 tok/s of prefill |
+| `thermite/flash-next-v123r-prefill-2/champion` | The first run's best on v1.2.3: 2,377 tok/s |
+| `recipe-v1.2.3` | The first climb's starting point: TensorFold v1.2.3 with the recipe's patches `0001` to `0003` brought to it |
+| `qwen38-flash-climb` | TensorFold v1.1.4 with the recipe's 17 patches, as it was published |
+| `stock-v1.2.3`, `qwen38-flash-climb-v1.2.3`, `quality-hook`, `quality-hook-v1.2.3` | The other starting points measured, and the logprob hooks alone |
+| `main` | TensorFold's own |
+
+## Licences
+
+TensorFold is under its own licences (`LICENSE`, `NOTICE`, `LICENSES/`). The recipe's patches are Mia AI Lab's, under the MIT License (`LICENSES/MiaAI-Lab-MIT.txt`, `NOTICE-recipe`). [MODIFICATIONS.md](MODIFICATIONS.md) lists every file this fork changes.
+
+---
+
+*TensorFold's own README follows.*
+
 <p align="center">
   <a href="https://ko-fi.com/ashxhart">Help Support TensorFold</a> ·
   <a href="https://x.com/tensorfold_dev">@tensorfold_dev on X</a>

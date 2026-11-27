@@ -12,6 +12,8 @@ Two commits of this fork, for the hill climb's quality check, carried over from 
 
 ## The climb's earlier changes
 
+The top of `README.md` and `assets/mia-tensorfold-thermite.png` say what this fork is; TensorFold's own README follows them.
+
 `recipe/v1.2.3-climb/` holds the 25 changes the hill climb kept on its v1.2.3 base, as patch files for that base. They are not applied here: each is an experiment of the climb on this base.
 
 ## The files changed
@@ -59,3 +61,5 @@ Two commits of this fork, for the hill climb's quality check, carried over from 
 - `zig/tests/cuda/main.zig`
 - `zig/tests/cuda/main_usage.zig`
 - `zig/tests/cuda/qmmf_prompt_mx_tests.zig`
+- `README.md`
+- `assets/mia-tensorfold-thermite.png`
