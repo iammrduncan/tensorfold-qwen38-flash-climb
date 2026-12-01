@@ -149,6 +149,9 @@ pub const Hooks = struct {
     moe_add: ?MoeAdd = null,
     /// The rows are prompt tokens (a fill), not a decode or verify window.
     prompt: bool = false,
+    layer47_deferred: bool = false,
+    layer47_buffer: u64 = 0,
+    layer47_base: usize = 0,
     /// The last row's scores also in seq.logits (a sync, a vocab-row copy); drafted windows' draws read device rows.
     host_logits: bool = true,
     /// Prompt cache marks inside this pass (TF_FLASHNEXT_KEEP_INPASS): each one's states go to its kept state's buffer.

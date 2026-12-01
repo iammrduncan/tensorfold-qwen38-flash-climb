@@ -5,6 +5,12 @@ const wt = @import("cuda_prompt_wt.zig");
 
 pub const wide = wt.wide;
 pub const row_bytes = wide * 2;
+pub const pss_bytes = (wt.dims / 256) * wt.streams * 4;
+pub const record_bytes = row_bytes + pss_bytes;
+
+pub fn pssPtr(storage: u64, row: usize) u64 {
+    return storage + max_rows * row_bytes + row * pss_bytes;
+}
 pub const max_rows: usize = 65_536;
 
 pub const Buffer = struct {
@@ -15,6 +21,8 @@ pub const Buffer = struct {
     n: usize = 0,
     from: usize = 0,
     owner: ?u64 = null,
+    /// Rows whose layer-47 query and MLP work is still pending in the stream and norm-sum planes.
+    layer47_n: usize = 0,
 
     pub fn deinit(b: *Buffer) void {
         if (b.storage) |*s| s.free();
@@ -26,14 +34,15 @@ pub const Buffer = struct {
         if (b.owner == owner) {
             b.owner = null;
             b.n = 0;
+            b.layer47_n = 0;
         }
     }
 };
 
-/// Reserve at most 1.25 GiB. An unavailable reservation keeps the eager path available.
+/// Reserve at most 1.26 GiB for stream rows and their layer-47 norm sums. Allocation failure keeps eager replay available.
 pub fn reserve(gpa: std.mem.Allocator, d: *cuda.Driver) !Buffer {
     var b: Buffer = .{ .gpa = gpa };
-    b.storage = cuda.DeviceBuffer.alloc(d, max_rows * row_bytes) catch return b;
+    b.storage = cuda.DeviceBuffer.alloc(d, max_rows * record_bytes) catch return b;
     b.ids = gpa.alloc(u32, max_rows) catch {
         b.storage.?.free();
         b.storage = null;

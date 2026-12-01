@@ -120,6 +120,8 @@ pub fn Pass(comptime Tri: type) type {
         staged: bool = false,
         /// This round's lanes take their attention in one launch a kernel (batch_lanes, TF_FLASHNEXT_ATTN_LANES).
         lanes_attn: bool = false,
+        /// This prompt chunk produced only layer-47's KV/indexer/pool cache; its final streams await the MTP flush.
+        deferred_layer47: bool = false,
 
         // ---- launches ----------------------------------------------------------------------------------------
 
@@ -387,6 +389,30 @@ pub fn Pass(comptime Tri: type) type {
         pub fn attnRowsCache(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt) !void {
             return @import("cuda_batch_cache.zig").rows(self, lw, ai, pa, n, at);
         }
+
+        /// Finish layer 47 after its cache-only prompt pass, restoring the saved streams and norm sums.
+        pub fn replayLayer47(self: *Self, lw: *const Layer, output_row: usize) !void {
+            const s = self.s;
+            const n = self.rows;
+            const layer = layers_n - 1;
+            try self.readoutKeep(lw.attn_hc, 0, n, .{});
+            self.zero_slices = zs.usable(s.part_zero, 0, self.m.collective != null, lw.out.native != null);
+            try self.attnBlock(lw, wt.attnIndex(layer));
+            const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
+            self.zero_slices = false;
+            if (hc.fuses(self, lw.mlp_hc, n, .{})) {
+                try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                try hc.readoutNative(self, lw.mlp_hc, 0, n);
+            } else {
+                try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                try self.readoutKeep(lw.mlp_hc, 0, n, .{});
+            }
+            try self.moeBlock(lw);
+            try self.moeAdds(layer, .{});
+            self.pending = layer;
+            try self.writeback(0, n);
+            try self.copy(@import("cuda_mtp_stage.zig").row_bytes * output_row + self.hooks.layer47_buffer, s.h, n * wide * 2);
+        }
         /// `n` rows of attention and all of its proposal outputs; the default full path.
         pub fn attnRows(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt) !void {
             try self.attnRowsCache(lw, ai, pa, n, at);
@@ -514,6 +540,7 @@ pub fn Pass(comptime Tri: type) type {
             self.pos0 = pos0;
             self.pending = null;
             self.pending_f32 = false;
+            self.deferred_layer47 = false;
             // the gather writes the scratch's pinned rows, so the last pass's uploads must have read them first
             if (!self.prepared and !self.staged) try s.ready();
             const emb = s.hostEmb(n);
@@ -542,6 +569,20 @@ pub fn Pass(comptime Tri: type) type {
                     }
                     if (self.pending != null) try self.writeback(0, n);
                     try self.pleBlock(lw, ids);
+                }
+                if (layer == layers_n - 1 and self.hooks.layer47_deferred) {
+                    try self.writeback(0, n);
+                    const buffer_ptr = self.hooks.layer47_buffer;
+                    const base = self.hooks.layer47_base;
+                    if (buffer_ptr == 0 or base + n > @import("cuda_mtp_stage.zig").max_rows) return error.UnexpectedTensor;
+                    try self.copy(buffer_ptr + base * wide * 2, s.h, n * wide * 2);
+                    try self.copy(@import("cuda_mtp_stage.zig").pssPtr(buffer_ptr, base), s.pss, n * pss_n * 4);
+                    try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
+                    self.zero_slices = zs.usable(s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
+                    try self.attnBlockCache(lw, wt.attnIndex(layer));
+                    self.zero_slices = false;
+                    self.deferred_layer47 = true;
+                    continue;
                 }
                 if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
                     try hc.writebackNorm(self, lw.attn_hc, 0, n);

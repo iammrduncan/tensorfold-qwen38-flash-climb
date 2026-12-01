@@ -143,10 +143,30 @@ pub fn Ops(comptime Tri: type) type {
         pub fn prefillChunk(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark) !void {
             if (stop > d.cap or stop <= at or stop - at > d.rows_cap) return error.PromptTooLong;
             if (seq.fed != at or d.len != at or d.drafted != 0 or d.pending != 0) return error.PositionMismatch;
+            d.prompt_seq = seq;
             d.media = if (seq.media) |*m| m.view() else null;
             const last = stop == ids.len;
-            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks });
+            const deferred = !last and d.pg.pt == 0 and o.main == null and o.e.mtp_deferred.storage != null and
+                (o.e.mtp_deferred.owner == null or o.e.mtp_deferred.owner.? == d.kc.ptr) and
+                o.e.mtp_deferred.n + stop - at <= o.e.mtp_deferred.cap;
+            const b = &o.e.mtp_deferred;
+            if (deferred and b.owner == null) {
+                b.from = d.len;
+                b.owner = d.kc.ptr;
+                d.mtp_deferred = b;
+            }
+            const staged_before = b.layer47_n;
+            try o.forwardMain(seq, ids[at..stop], .{
+                .logits = if (last) .last else .none,
+                .streams = d.streams.ptr,
+                .prompt = true,
+                .marks = marks,
+                .layer47_deferred = deferred,
+                .layer47_buffer = if (deferred) b.storage.?.ptr else 0,
+                .layer47_base = b.n,
+            });
             const head_to = @min(stop, ids.len - 1);
+            if (deferred) b.layer47_n = staged_before + (head_to - at);
             if (head_to > at) try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
             if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;
         }
@@ -154,6 +174,7 @@ pub fn Ops(comptime Tri: type) type {
         /// The whole prompt a chunk of the engine's rows at a time, from an empty head cache.
         pub fn prefill(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32) !void {
             d.reset();
+            d.prompt_seq = seq;
             var at: usize = 0;
             while (at < ids.len) {
                 const stop = @min(ids.len, at + @min(o.e.chunk, d.rows_cap));
@@ -193,7 +214,7 @@ pub fn Ops(comptime Tri: type) type {
             }
             const start = b.n;
             const st = d.stream orelse return error.MissingStream;
-            try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(b.storage.?.ptr + start * mtp_stage.row_bytes, rows + inline_n * wide * 2, queued * mtp_stage.row_bytes, st.handle), "cuMemcpyDtoDAsync");
+            if (b.layer47_n < start + queued) try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(b.storage.?.ptr + start * mtp_stage.row_bytes, rows + inline_n * wide * 2, queued * mtp_stage.row_bytes, st.handle), "cuMemcpyDtoDAsync");
             @memcpy(b.ids[start..][0..queued], next[inline_n..]);
             b.n += queued;
             d.len += queued;
@@ -204,11 +225,42 @@ pub fn Ops(comptime Tri: type) type {
             if (b.owner == null or b.n == 0 or b.owner.? != d.kc.ptr) return;
             const end = d.len;
             const n = b.n;
+            if (b.layer47_n > 0) try o.replayLayer47(d, b);
             b.owner = null;
             b.n = 0;
+            b.layer47_n = 0;
             d.len = b.from;
             try o.forwardHeadImpl(d, b.ids[0..n], b.storage.?.ptr, false, mtp.prefillLean());
             if (d.len != end) return error.PositionMismatch;
+        }
+
+        fn replayLayer47(o: Self, d: *Draft, b: *mtp_stage.Buffer) !void {
+            const seq = d.prompt_seq orelse return error.MissingSequence;
+            const e = o.e;
+            const n = b.layer47_n;
+            if (n == 0 or n > b.cap or b.from + n > seq.cap) return error.UnexpectedTensor;
+            const chunk_rows = @min(e.chunk, d.rows_cap);
+            const s = try e.reserve(@min(chunk_rows, n));
+            const scores = try e.reserveScores(seq.cap, s.cap);
+            var p: batch.Pass(Tri) = .{
+                .gpa = e.gpa, .io = e.io, .stream = e.stream.*, .tri = o.tri,
+                .k = &e.batch_k, .s = s,
+                .m = if (seq.untaught) e.shipped() else e.model(),
+                .seq = seq.view(scores), .hooks = .{ .logits = .none, .prompt = true, .layer47_buffer = b.storage.?.ptr },
+            };
+            const lw = &p.m.layers[wt.layers_n - 1];
+            var at: usize = 0;
+            while (at < n) {
+                const m = @min(chunk_rows, n - at);
+                p.rows = m;
+                p.pos0 = b.from + at;
+                try p.copy(s.h, b.storage.?.ptr + at * mtp_stage.row_bytes, m * wide * 2);
+                try p.copy(s.pss, mtp_stage.pssPtr(b.storage.?.ptr, at), m * batch.pss_n * 4);
+                try p.stage(b.ids[at..][0..m]);
+                try p.replayLayer47(lw, at);
+                at += m;
+            }
+            b.layer47_n = 0;
         }
 
         fn forwardHeadImpl(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool, lean: bool) !void {
