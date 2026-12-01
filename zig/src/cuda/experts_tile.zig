@@ -19,17 +19,25 @@ pub const Tile = struct {
     mod: Module,
     fns: [2]Function,
     resident: [2]usize,
+    fast_fns: [2]Function = undefined,
+    fast_resident: [2]usize = .{ 0, 0 },
     selection: Mode,
     pub const symbols = [2][:0]const u8{ "tf_nvfp4_tile_swiglu", "tf_nvfp4_tile_down_f32" };
+    pub const fast_symbols = [2][:0]const u8{ "tf_nvfp4_tile_fast_swiglu", "tf_nvfp4_tile_fast_down_f32" };
     pub const shared = [2]u32{ 4 * (4096 + 4 * 2 * 576), 3 * (4096 + 4 * 576) };
+    pub const fast_shared = [2]u32{ 4 * (4096 + 4 * 2 * 576), 4 * (4096 + 4 * 576) };
     pub fn load(d: *const Driver, sms: usize, selection: Mode) !Tile {
         if (selection == .off) return error.PromptExpertTileDisabled;
         const kernels = @import("kernels.zig");
         if (!kernels.available) return error.BuiltWithoutKernels;
         var m = try Module.load(d, kernels.nvfp4_experts_tile);
         errdefer m.unload();
-        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .selection = selection };
+        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .fast_fns = undefined, .fast_resident = undefined, .selection = selection };
         for (symbols, shared, &tile.fns, &tile.resident) |name, bytes, *f, *resident| {
+            f.* = try m.function(name);
+            resident.* = @max(1, try f.occupancy(128, bytes)) * sms;
+        }
+        for (fast_symbols, fast_shared, &tile.fast_fns, &tile.fast_resident) |name, bytes, *f, *resident| {
             f.* = try m.function(name);
             resident.* = @max(1, try f.occupancy(128, bytes)) * sms;
         }
@@ -42,13 +50,17 @@ pub const Tile = struct {
         return t.selection != .off and (epi == .up or (epi == .down_f32 and t.selection == .both));
     }
     pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
+        return t.runFor(false, s, epi, in, l, p, out, items, skip);
+    }
+    pub fn runFor(t: *const Tile, fast: bool, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
         if (!t.takes(epi) or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;
         const gate = epi == .up;
         const index: usize = if (gate) 0 else 1;
         const n = if (gate) l.width else l.dims;
         const k = if (gate) l.dims else l.width;
         if (n == 0 or k == 0 or n % 32 != 0 or k % 32 != 0 or in.stride < k) return error.BadExpertShape;
-        const grid = @min(items * ((n / 32 + 3) / 4), t.resident[index]);
+        const res = if (fast) t.fast_resident[index] else t.resident[index];
+        const grid = @min(items * ((n / 32 + 3) / 4), res);
         if (grid == 0) return;
         var a: launch.Args = .{};
         a.add(in.x);
@@ -62,7 +74,9 @@ pub const Tile = struct {
         a.add(@as(i32, @intCast(n)));
         a.add(if (gate) l.limit else @as(f32, 0));
         a.add(skip);
-        try launch.launch(t.fns[index], .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = shared[index] }, s, &a);
+        const f = if (fast) t.fast_fns[index] else t.fns[index];
+        const smem = if (fast) fast_shared[index] else shared[index];
+        try launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = smem }, s, &a);
     }
 };
 test {

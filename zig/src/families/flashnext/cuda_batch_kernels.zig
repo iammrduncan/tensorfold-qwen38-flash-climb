@@ -43,6 +43,8 @@ pub const Forms = struct {
     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
+    mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
+    expert_fast: bool = false, // TF_FLASHNEXT_PROMPT_EXPERT_FAST (1: bf16 scale-folded NVFP4 prompt experts)
 
     pub fn resolve() Forms {
         return .{
@@ -53,6 +55,8 @@ pub const Forms = struct {
             .readout_rows = @import("cuda_chunk.zig").readoutTileRows(),
             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
             .readout_fused = @import("readout_fused.zig").on(),
+            .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
+            .expert_fast = @import("cuda_prompt_knobs.zig").expertFast(),
         };
     }
 };
@@ -79,6 +83,8 @@ pub const Kernels = struct {
     tiles: tk.TileKernels,
     /// qmmf's lane, BF16 projections from qmmf.prompt_rows rows on its 128-row tile (TF_FLASHNEXT_PROMPT_BF16=0: off).
     native_lane: cuda.qmmf.Lane,
+    /// Same-input decode projections in one qmmf launch (shared_expert gate + up).
+    native_group: cuda.qmmf_group.Group,
     nvfp4: cuda.experts.Nvfp4Experts,
     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
     fp8: cuda.experts.Fp8Experts,
@@ -129,10 +135,15 @@ pub const Kernels = struct {
         errdefer k.tiles.unload();
         k.router = try cuda.grouped.Router.resolve(k.experts);
         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
-        k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
+        const cap_major = (try d.currentCapability()) / 10;
+        k.native_lane = try cuda.qmmf.Lane.load(d, cap_major); // the current device: its tiles
         errdefer k.native_lane.unload();
+        const pdl = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PDL", false);
+        k.native_lane.pdl = pdl and cap_major >= 9;
+        k.native_group = try cuda.qmmf_group.Group.load(&k.native_lane);
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
+        try k.native_lane.loadPromptMx(k.forms.mx_min_n); // prompt passes only (nativeMatmulFor)
         const sms = try currentSmCount(d);
         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
         errdefer k.nvfp4.unload();
@@ -162,6 +173,13 @@ pub const Kernels = struct {
     /// A native projection over m rows on the lane (its 128-row tile for BF16 from qmmf.prompt_rows rows).
     pub fn nativeMatmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
+    }
+
+    /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take the relaxed
+    /// 128 x 128 MXFP8 tile (one fp32 chain over K, no slices: `y` holds the whole sum).
+    pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
+        if (prompt and k.native_lane.takesPromptMx(w)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
+        return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
     }
 
     /// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.

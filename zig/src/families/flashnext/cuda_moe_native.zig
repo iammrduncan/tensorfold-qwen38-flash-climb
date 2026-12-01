@@ -34,11 +34,11 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     const side = try shared.fork(self, native, n);
     switch (owned.format) {
         .nvfp4 => {
-            const pt = nvfp4_tile.size(self.k, n);
+            const pt = nvfp4_tile.sizeFor(self.k, n, self.hooks.prompt);
             try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
             const items = cuda.grouped.maxItems(pairs, e, pt);
-            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
-            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+            try nvfp4_tile.runFor(self.k, pt, self.hooks.prompt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+            try nvfp4_tile.runFor(self.k, pt, self.hooks.prompt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
         },
         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
         else => return error.UnsupportedQuantization,

@@ -18,20 +18,24 @@ comptime {
 }
 
 /// The instance a group takes: its mode and column tile (64, or the 32-column half tile).
-pub const Kind = enum { fp4, fp8, bf16, bf16_half };
-const kinds = [4]Kind{ .fp4, .fp8, .bf16, .bf16_half };
+pub const Kind = enum { fp4, fp8, bf16, bf16_half, mxfp8, mxfp8_half };
+const kinds = [6]Kind{ .fp4, .fp8, .bf16, .bf16_half, .mxfp8, .mxfp8_half };
 
-const symbols = [4][2][:0]const u8{
+const symbols = [6][2][:0]const u8{
     .{ "tf_qmmf_group_fp4", "tf_qmmf_group_fp4_c" },
     .{ "tf_qmmf_group_fp8", "tf_qmmf_group_fp8_c" },
     .{ "tf_qmmf_group_bf16", "tf_qmmf_group_bf16_c" },
     .{ "tf_qmmf_group_bf16_half", "tf_qmmf_group_bf16_half_c" },
+    .{ "tf_qmmf_group_mxfp8", "tf_qmmf_group_mxfp8_c" },
+    .{ "tf_qmmf_group_mxfp8_half", "tf_qmmf_group_mxfp8_half_c" },
 };
 
 fn shared(kind: Kind) u32 {
     return switch (kind) {
         .fp4 => q.sharedBytes(.fp4, 16),
         .fp8 => q.sharedBytes(.fp8, 16),
+        .mxfp8 => q.sharedBytes(.mxfp8, 16),
+        .mxfp8_half => q.halfShared(.mxfp8),
         .bf16 => q.sharedBytes(.bf16, 16),
         .bf16_half => q.halfShared(.bf16),
     };
@@ -43,15 +47,16 @@ pub const Shape = struct { kind: Kind, cluster: u32, blocks: u32, segs: Segs };
 /// The grouped launch of `ws` into `outs` over `m` rows, or null where any projection's own launch differs in form.
 pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape {
     if (ws.len < 2 or ws.len > most or ws.len != outs.len or m == 0 or m > max_rows) return null;
-    if (!l.clusters or l.fuse_split_n != 0) return null; // pre-sm_90 slices meet in reduce_kernel; fused calls differ
+    if (!l.clusters) return null; // pre-sm_90 slices meet in reduce_kernel
     const mode = ws[0].mode;
-    if (mode != .fp4 and mode != .fp8 and mode != .bf16) return null;
+    if (mode != .fp4 and mode != .fp8 and mode != .mxfp8 and mode != .bf16) return null;
     var half: ?bool = null;
     var widest: u32 = 1;
     for (ws, 0..) |w, i| {
         if (w.mode != mode or w.k != ws[0].k or w.k % q.group != 0 or w.n == 0) return null;
         for (outs[i + 1 ..]) |o| if (o == outs[i]) return null;
         const p = q.planFor(m, w, l.clusters);
+        if (l.fuse_split_n != 0 and w.n >= l.fuse_split_n) return null;
         if (p.bm != 16 or p.fused or p.reduce or p.cluster != (p.sk > 1) or l.usesPrompt(m, w)) return null;
         // matmulOut's own choice: half tiles for small BF16 grids
         const h = q.halfModeIndex(w.mode) != null and ((w.n + 63) / 64) * p.sk < l.half_below;
@@ -71,6 +76,7 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
     const kind: Kind = switch (mode) {
         .fp4 => .fp4,
         .fp8 => .fp8,
+        .mxfp8 => if (half.?) .mxfp8_half else .mxfp8,
         else => if (half.?) .bf16_half else .bf16,
     };
     return .{ .kind = kind, .cluster = widest, .blocks = first, .segs = segs };
@@ -78,7 +84,7 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
 
 /// The grouped instances, from the lane's module.
 pub const Group = struct {
-    fns: [4][2]Function,
+    fns: [6][2]Function,
 
     pub fn load(l: *const q.Lane) !Group {
         var g: Group = undefined;

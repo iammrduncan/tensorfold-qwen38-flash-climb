@@ -36,20 +36,34 @@ pub const Side = struct {
 pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
     const s = pass.s;
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+    const w_gate = native.shared[0].native.?;
+    const w_up = native.shared[1].native.?;
+    if (cuda.qmmf_group.plan(pass.k.native_lane, &.{ w_gate, w_up }, &.{ s.shared_gate, s.shared_up }, n)) |sh| {
+        try pass.k.native_group.launch(st, s.mixed, n, dims, sh, pass.k.native_lane.pdl);
+    } else {
+        try pass.k.nativeMatmul(st, s.mixed, dims, n, w_gate, s.shared_gate, s.native_part, .bf16);
+        try pass.k.nativeMatmul(st, s.mixed, dims, n, w_up, s.shared_up, s.native_part, .bf16);
+    }
     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
     try down(pass, st, s.shared_act, native, n);
 }
 
 /// The whole shared down into y's slot at any eligible rows (faster than the prompt tile and scatter); else scatter.
+fn isPrompt(pass: anytype) bool {
+    const T = @TypeOf(pass);
+    const S = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
+    return if (@hasField(S, "hooks")) pass.hooks.prompt else false;
+}
+
 pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize) !void {
     const s = pass.s;
     const w = native.shared[2].native.?;
+    if (isPrompt(pass) and w.n == dims and pass.k.native_lane.takesPromptMx(w))
+        return pass.k.native_lane.matmulPromptMxStrided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims, .f32);
     if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
         return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
-    try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
+    try pass.k.nativeMatmulFor(isPrompt(pass), st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
 }
 

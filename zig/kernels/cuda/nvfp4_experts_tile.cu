@@ -17,6 +17,16 @@ using tf_common::fp4pair;
 
 using tf_common::e4m3f;
 
+using tf_common::mul2;
+
+// An e4m3 scale in both bf16 halves (bytes 0 and 2 of x, the others zero), exact.
+__device__ __forceinline__ uint32_t e4m3x2(uint32_t x) {
+  const uint32_t t = ((x & 0x007F007Fu) << 4) | ((x & 0x00800080u) << 8);
+  uint32_t r;
+  asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7B807B80u), "r"(0x80008000u));
+  return r;
+}
+
 __device__ __forceinline__ void mma0(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
 
 template <int M>
@@ -24,6 +34,37 @@ struct WStage {
   uint4 w[M];
   uint4 s[M];
 };
+
+template <int M>
+struct WStageFast {
+  uint4 w[M];
+  uint2 sc[M][2];
+};
+
+// Relaxed prompt compute: folds each e4m3 group scale into the bf16 weight pair (exact in bf16: <= 6 sig bits)
+// and accumulates continuously in fp32 mma over K (no per-16 scalar fmaf). Row bits do not depend on cnt/batching.
+template <int M, int RT>
+__device__ __forceinline__ void scompute_fast(float (&acc)[M][RT][NTW][4], const WStageFast<M>& st, const char* xs,
+                                              int lane, const uint32_t (&pick)[2]) {
+  uint4 xf[RT][2];
+#pragma unroll
+  for (int r = 0; r < RT; ++r)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) xf[r][h] = *reinterpret_cast<const uint4*>(xs + (r * XBYTES_PER_TILE) + (h * 32 + lane) * 16);
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const uint32_t sv = e4m3x2(__byte_perm(j < 2 ? st.sc[m][h].x : st.sc[m][h].y, 0u, pick[j & 1]));
+        const uint32_t b0 = mul2(fp4pair(word, 8 * h), sv);
+        const uint32_t b1 = mul2(fp4pair(word, 8 * h + 4), sv);
+#pragma unroll
+        for (int r = 0; r < RT; ++r) mma(acc[m][r][j], xf[r][h].x, xf[r][h].y, xf[r][h].z, xf[r][h].w, b0, b1);
+      }
+}
 
 template <int M, int RT>
 __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WStage<M>& st, const char* xs, int lane) {
@@ -62,7 +103,7 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
   }
 }
 
-template <int M, int EPI, int WARPS, int RT, int S>
+template <int M, int EPI, int WARPS, int RT, int S, bool FACT = true>
 __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                        const uint4* blk, bool active, const float* __restrict__ scale, int e, int KG,
                                        const int* __restrict__ members, int first, int cnt, int r0, void* out, int N,
@@ -126,13 +167,27 @@ __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restri
     if (active) {
       const char* base = smem + (g % S) * STRIDE;
       const char* wsm = base + XBYTES + wp * WSLAB;
-      WStage<M> st;
+      if constexpr (FACT) {
+        WStage<M> st;
 #pragma unroll
-      for (int m = 0; m < M; ++m) {
-        st.w[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + lane) * 16);
-        st.s[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + 32 + t) * 16);
+        for (int m = 0; m < M; ++m) {
+          st.w[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + lane) * 16);
+          st.s[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + 32 + t) * 16);
+        }
+        scompute<M, RT>(acc, st, base, lane);
+      } else {
+        const uint32_t b = gq & 1;
+        const uint32_t pick[2] = {b | 0x4040u | (b << 8), (b + 2) | 0x4040u | ((b + 2) << 8)};
+        WStageFast<M> st;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          st.w[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + lane) * 16);
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+            st.sc[m][h] = reinterpret_cast<const uint2*>(wsm + (m * BLOCK4 + 32) * 16)[(gq >> 1) * 2 + h];
+        }
+        scompute_fast<M, RT>(acc, st, base, lane, pick);
       }
-      scompute<M, RT>(acc, st, base, lane);
     }
   }
   cp_wait<0>();
@@ -152,7 +207,7 @@ __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restri
   for (int r = 0; r < RT; ++r) epilogue<EPI, M, RT>(acc, r, out, N, cb * COLS + 2 * t, pr0[r], pr1[r], v0[r], v1[r], limit);
 }
 
-template <int M, int EPI, int WARPS, int RTMAX, int S>
+template <int M, int EPI, int WARPS, int RTMAX, int S, bool FACT = true>
 __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                           const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
                                           const int* __restrict__ items, const int* __restrict__ counts,
@@ -173,18 +228,18 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
       const int rt = (cnt - r0 + 15) >> 4;
       if (RTMAX >= 4 && rt >= 4) {
         if constexpr (RTMAX >= 4)
-          qchunk<M, EPI, WARPS, 4, S>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
+          qchunk<M, EPI, WARPS, 4, S, FACT>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
         r0 += 64;
       } else if (RTMAX >= 3 && rt == 3) {
         if constexpr (RTMAX >= 3)
-          qchunk<M, EPI, WARPS, 3, S>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
+          qchunk<M, EPI, WARPS, 3, S, FACT>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
         r0 += 48;
       } else if (RTMAX >= 2 && rt >= 2) {
         if constexpr (RTMAX >= 2)
-          qchunk<M, EPI, WARPS, 2, S>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
+          qchunk<M, EPI, WARPS, 2, S, FACT>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
         r0 += 32;
       } else {
-        qchunk<M, EPI, WARPS, 1, S>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
+        qchunk<M, EPI, WARPS, 1, S, FACT>(smem, X, x_stride, slots, blk, active, scale, e, KG, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, wp);
         r0 += 16;
       }
     }
@@ -193,14 +248,16 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
 
 }
 
-#define TF_TILE4(NAME, M, EPI, RT, S)                                                                              \
+#define TF_TILE4(NAME, M, EPI, RT, S, FACT)                                                                        \
   extern "C" __global__ void __launch_bounds__(128)                                                              \
       NAME(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,             \
            const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,                        \
            const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,         \
            float limit, int skip) {                                                                              \
-    tf_nvfp4_tile::tile_body<M, EPI, 4, RT, S>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, \
-                                                    out, N, limit, skip);                                        \
+    tf_nvfp4_tile::tile_body<M, EPI, 4, RT, S, FACT>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, \
+                                                     out, N, limit, skip);                                        \
   }
-TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 4, 4)
-TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3)
+TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 4, 4, true)
+TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3, true)
+TF_TILE4(tf_nvfp4_tile_fast_swiglu, 2, 2, 4, 4, false)
+TF_TILE4(tf_nvfp4_tile_fast_down_f32, 1, 0, 4, 4, false)
