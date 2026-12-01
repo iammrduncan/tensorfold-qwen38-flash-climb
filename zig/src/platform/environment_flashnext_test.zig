@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
 }
 
-test "Flash Next strict env: the table holds all 48 settings: 32 switches, 10 integers, 1 real, 5 structured" {
+test "Flash Next strict env: the table holds all 53 settings: 34 switches, 12 integers, 1 real, 6 structured" {
     var counts: [4]usize = @splat(0);
     for (e.rules) |r| if (r.scope == .flashnext) {
         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
         counts[@backingInt(group(r))] += 1;
     };
-    try t.expectEqual([4]usize{ 32, 10, 1, 5 }, counts);
+    try t.expectEqual([4]usize{ 34, 12, 1, 6 }, counts);
 }
 
 test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
@@ -189,4 +189,14 @@ test "Flash Next strict env: the scope refuses only its own settings" {
         try t.expect(why == null);
         try t.expectError(error.InvalidEnvironment, e.checkScope(.flashnext, fx));
     }
+}
+
+test "Flash Next strict env: TF_FLASHNEXT_GATHER_READ takes pread or mmap and refuses the rest" {
+    const name = "TF_FLASHNEXT_GATHER_READ";
+    try check(name, "pread", true);
+    try check(name, "mmap", true);
+    try t.expectEqual(@as(u8, 0), try e.value(u8, name, "pread", 1));
+    try t.expectEqual(@as(u8, 1), try e.value(u8, name, "mmap", 0));
+    try t.expectEqual(@as(u8, 0), try e.value(u8, name, null, 0));
+    for ([_][]const u8{ "direct", "0", "1", "PREAD" }) |raw| try check(name, raw, false);
 }
