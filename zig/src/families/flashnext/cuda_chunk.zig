@@ -15,10 +15,10 @@ pub fn chunkRows() !usize {
 /// A pass's rows on a server of one stream: no request waits on a pass there, and this takes most of 16,384's gain.
 pub const lone_rows: usize = 8192;
 
-/// TF_FLASHNEXT_CHUNK_SOLO's rows: unset or blank, `lone_rows` when `lone`, else `busy` (off); below `busy`, refused.
+/// TF_FLASHNEXT_CHUNK_SOLO's rows: unset or blank, `lone_rows` when `lone`, else at least 4096; below `busy`, refused.
 pub fn parseSolo(v: ?[]const u8, busy: usize, lone: bool) !usize {
     const set = @import("sys").environment.parse("TF_FLASHNEXT_CHUNK_SOLO", v) catch return error.BadChunk;
-    if (set == null) return if (lone) @max(busy, lone_rows) else busy;
+    if (set == null) return if (lone) @max(busy, lone_rows) else @max(busy, 4096);
     return solo_chunk.parse(v, .{ .busy = busy, .most = batch.max_chunk }) catch {
         // a value below the busy chunk is the usual mistake, so it is named before the plain refusal
         if (!@import("builtin").is_test and set.? < busy) std.log.err("TF_FLASHNEXT_CHUNK_SOLO=\"{s}\": expected at least TF_FLASHNEXT_CHUNK ({d})", .{ v.?, busy });
@@ -51,9 +51,10 @@ test "TF_FLASHNEXT_CHUNK takes 1 to the largest measured pass and refuses the re
     for ([_][]const u8{ "0", "16385", "-1", "4k" }) |bad| try std.testing.expectError(error.BadChunk, parseChunk(bad));
 }
 
-test "TF_FLASHNEXT_CHUNK_SOLO is off unset, takes the busy chunk to the largest pass and refuses the rest" {
-    try std.testing.expectEqual(@as(usize, 1536), try parseSolo(null, 1536, false));
-    try std.testing.expectEqual(@as(usize, 1536), try parseSolo("", 1536, false));
+test "TF_FLASHNEXT_CHUNK_SOLO defaults to 4096 rows, takes the busy chunk to the largest pass and refuses the rest" {
+    // Unset and blank solo overrides take the 4096-row minimum while a prompt runs alone.
+    try std.testing.expectEqual(@as(usize, 4096), try parseSolo(null, 1536, false));
+    try std.testing.expectEqual(@as(usize, 4096), try parseSolo("", 1536, false));
     try std.testing.expectEqual(@as(usize, 8192), try parseSolo("8192", 1536, false));
     try std.testing.expectEqual(@as(usize, 1536), try parseSolo("1536", 1536, false));
     for ([_][]const u8{ "1024", "0", "16385", "8k" }) |bad| try std.testing.expectError(error.BadChunk, parseSolo(bad, 1536, false));
