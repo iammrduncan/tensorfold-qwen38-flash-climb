@@ -135,6 +135,7 @@ pub const Engine = struct {
     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
     /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
     kv: kv_format.Kv = .bf16,
+    mtp_deferred: @import("cuda_mtp_stage.zig").Buffer = .{},
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
@@ -150,6 +151,7 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         e.gpa = gpa;
+        e.mtp_deferred = .{ .gpa = gpa };
         e.io = io;
         e.driver = driver;
         e.stream = stream;
@@ -244,6 +246,7 @@ pub const Engine = struct {
         e.pockets.deinit();
         if (e.batch_s) |*bs| bs.free(e.gpa);
         if (e.scores) |*b| b.free();
+        e.mtp_deferred.deinit();
         e.batch_k.deinit();
         e.ngram.deinit();
         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
@@ -434,7 +437,7 @@ pub const Engine = struct {
             at += n;
         }
         if (hooks.tail) |t| try t.last(e.stream.*, s.ple_nrow);
-        if (hooks.logits == .none) try e.complete();
+        if (hooks.logits == .none and !(hooks.prompt and hooks.streams != 0)) try e.complete();
         seq.fed += ids.len;
     }
     /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).
